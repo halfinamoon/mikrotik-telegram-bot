@@ -291,7 +291,7 @@ def _status_text(row, sessions, with_count=False):
 
 def _detail_row(ctx, code):
     rows = ctx.get('rows') or []
-    return next((r for r in rows if r.get('name') == code), rows[0] if rows else {})
+    return next((r for r in rows if r.get('name') == code), {})
 
 
 def screen_detail(ctx, code, origin, notice=None):

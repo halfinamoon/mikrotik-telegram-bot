@@ -248,6 +248,17 @@ class TestDetailScreens(unittest.TestCase):
         _, k3 = hotspot.screen_confirm(detail_ctx({**long_row, 'id': '*' + 'A' * 34}), 'a' * 24, 'h')
         self.assertEqual(k3['inline_keyboard'][0][1], {'text': '🗑 Yes, delete', 'disabled': {}})
 
+    def test_detail_mismatched_row_never_substituted(self):
+        other = {**ROW, 'name': 'other', 'password': 'otherpw', 'profile': 'otherpkg', 'id': '*9999'}
+        ctx = {'rows': [other], 'active': []}
+        t, k = hotspot.screen_detail(ctx, 'ab3k9m', 'h')
+        self.assertEqual(t, '👤 ab3k9m\n🛡️ Protected account — read-only')
+        self.assertNotIn('otherpw', t); self.assertNotIn('otherpkg', t)
+        self.assertFalse(any(b.get('callback_data', '').split(':')[0] in ('kick', 'dis', 'en', 'del') for b in flat(k)))
+        tc, kc = hotspot.screen_confirm(ctx, 'ab3k9m', 'h')
+        self.assertNotIn('otherpw', tc); self.assertNotIn('*9999', tc)
+        self.assertEqual(kc['inline_keyboard'][0][1], {'text': '🗑 Yes, delete', 'disabled': {}})
+
     def test_edge_screens(self):
         self.assertEqual(hotspot.screen_deleted('abc'), ('🗑 Deleted abc', hotspot.kb([[{'text': '👥 All users', 'callback_data': 'usr:p:1'}, {'text': '🏠 Home', 'callback_data': 'home'}]])))
         self.assertEqual(hotspot.screen_notfound('abc')[0], 'User abc not found')

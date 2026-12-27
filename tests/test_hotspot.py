@@ -562,3 +562,71 @@ class TestCallbackRouter(unittest.TestCase):
         with patch.object(hotspot, 'edit_message', lambda *a, **k: {'ok': False, 'description': 'Bad Request: message to edit not found'}):
             hotspot.handle_callback(self.cq)
         self.assertEqual(self.marks[-1], ('send', '🤖 Hotspot Users'))
+
+class TestMessagesAndSecret(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[dict(ROW)], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+        self.sent, self.deleted = [], []
+        for name, fn in (('answer_callback', lambda *a, **k: {'ok': True}), ('edit_message', lambda *a, **k: {'ok': True})):
+            p = patch.object(hotspot, name, fn); p.start(); self.addCleanup(p.stop)
+        p = patch.object(hotspot, 'send_screen', lambda c, t, rm=None: self.sent.append((c, t, rm)) or {'ok': True}); p.start(); self.addCleanup(p.stop)
+        p = patch.object(hotspot, 'delete_message', lambda c, m: self.deleted.append(m) or {'ok': True}); p.start(); self.addCleanup(p.stop)
+
+    def test_verify_secret(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TELEGRAM_WEBHOOK_SECRET', None)
+            self.assertFalse(hotspot.verify_secret('x'))
+        with patch.dict(os.environ, {'TELEGRAM_WEBHOOK_SECRET': 's3cr3t'}):
+            self.assertTrue(hotspot.verify_secret('s3cr3t')); self.assertFalse(hotspot.verify_secret('no'))
+            self.assertFalse(hotspot.verify_secret(None)); self.assertFalse(hotspot.verify_secret('s3cr3té'))
+
+    def test_start_and_text_routing(self):
+        admin = {'text': ' /start ', 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}}
+        self.assertTrue(hotspot.handle_update({'message': admin}))
+        self.assertEqual(self.sent[-1][0], 7); self.assertEqual(self.sent[-1][1], '🤖 Hotspot Users')
+        self.assertEqual([b['callback_data'] for b in flat(self.sent[-1][2])], ['find', 'usr:p:1', 'act:p:1'])
+        self.assertTrue(hotspot.handle_update({'message': {**admin, 'from': {'id': 8}}}))
+        self.assertEqual(self.sent[-1], (8, '🔒 Admin only', None))
+        self.assertTrue(hotspot.handle_update({'message': {**admin, 'chat': {'id': -5, 'type': 'group'}}}))
+        self.assertEqual(self.sent[-1], (-5, 'Open a private chat with the bot', None))
+        for txt in ('📱 Devices', '/status', '/help', 'hello'):
+            self.assertTrue(hotspot.handle_update({'message': {**admin, 'text': txt}}))
+            self.assertEqual(self.sent[-1][1], '🤖 Hotspot Users')
+        self.assertFalse(hotspot.handle_update({'message': {**admin, 'from': {'id': 8}, 'text': 'hello'}}))
+        self.assertFalse(hotspot.handle_update({'message': {**admin, 'chat': {'id': -5, 'type': 'group'}, 'text': 'hello'}}))
+        self.assertFalse(hotspot.handle_update({'message': {**admin, 'text': ''}}))
+        self.assertFalse(hotspot.handle_update({'message': {'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}, 'photo': []}}))
+        self.assertFalse(hotspot.handle_update({'edited_message': {}})); self.assertFalse(hotspot.handle_update('nope'))
+        self.assertEqual(self.api.calls, [])
+
+    def test_find_reply_flow(self):
+        prompt = {'message_id': 44, 'from': {'id': 123, 'is_bot': True}, 'text': hotspot.FIND_PROMPT}
+        msg = {'message_id': 45, 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}, 'text': ' AB ', 'reply_to_message': prompt}
+        self.assertTrue(hotspot.is_find_reply(msg))
+        self.assertTrue(hotspot.handle_update({'message': msg}))
+        self.assertEqual(self.deleted, [44]); self.assertEqual(self.sent[-1][0], 7)
+        self.assertIn('🔎 "ab" — 1 users · Page 1 / 1', self.sent[-1][1]); self.assertNotIn('🤖', self.sent[-1][1])
+        self.sent.clear(); self.deleted.clear()
+        self.assertTrue(hotspot.handle_update({'message': {**msg, 'text': 'ab!'}}))
+        self.assertEqual(self.deleted, [44]); self.assertEqual(self.sent[-1][:2], (7, 'Use letters and numbers only (max 24).'))
+        self.assertEqual([b['callback_data'] for b in flat(self.sent[-1][2])], ['home'])
+        old_prompt = {**prompt, 'text': '🔎 Find user — type the first letters of the code (e.g. ab) and send it as a reply.'}
+        old_msg = {**msg, 'reply_to_message': old_prompt}
+        self.sent.clear(); self.deleted.clear()
+        self.assertFalse(hotspot.is_find_reply(old_msg))
+        self.assertTrue(hotspot.handle_update({'message': old_msg}))                     # old prompt reply -> plain text -> Home
+        self.assertEqual(self.deleted, []); self.assertEqual(self.sent[-1][1], '🤖 Hotspot Users')
+        self.assertFalse(hotspot.is_find_reply({**msg, 'reply_to_message': {**prompt, 'from': {'id': 999}}}))
+        self.assertFalse(hotspot.is_find_reply({k: v for k, v in msg.items() if k != 'reply_to_message'}))
+        self.assertFalse(hotspot.is_find_reply({**msg, 'reply_to_message': {**prompt, 'text': 'some other bot message'}}))
+        self.sent.clear(); self.deleted.clear()
+        self.assertTrue(hotspot.handle_update({'message': {**msg, 'from': {'id': 8}}}))
+        self.assertEqual((self.deleted, self.sent[-1]), ([], (7, '🔒 Admin only', None)))
+        hotspot.invalidate_caches(); self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
+        self.sent.clear(); self.deleted.clear()
+        self.assertTrue(hotspot.handle_update({'message': msg}))
+        self.assertEqual(self.deleted, [44]); self.assertEqual(self.sent[-1][:2], (7, '❌ Router not reachable'))
+        self.assertEqual(flat(self.sent[-1][2]), [{'text': '🔄 Try again', 'callback_data': 'rf:usr:pre:ab:p:1'}, {'text': '🏠 Home', 'callback_data': 'home'}])
+        self.sent.clear(); self.assertTrue(hotspot.handle_update({'callback_query': {'id': 'q', 'data': 'bogus', 'from': {'id': 7}, 'message': {'message_id': 1, 'chat': {'id': 7, 'type': 'private'}}}}))
+        self.assertEqual(self.sent, [])

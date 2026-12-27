@@ -835,3 +835,131 @@ def handle_callback(cq):
             _edit_or_send(chat_id, message_id, *screen_error('❌ Router not reachable', retry_data=_retry_data(p)))
         except Exception:
             pass
+
+
+_secret_warned = False
+
+
+def verify_secret(header_value) -> bool:
+    global _secret_warned
+    secret = os.getenv('TELEGRAM_WEBHOOK_SECRET')
+    if not secret:
+        if not _secret_warned:
+            _secret_warned = True
+            logger.warning('hs webhook secret missing')
+        return False
+    try:
+        return hmac.compare_digest(header_value if isinstance(header_value, str) else '', secret)
+    except TypeError:  # non-ASCII forged header/secret: fail closed, never raise
+        return False
+
+
+def is_find_reply(msg) -> bool:
+    if not isinstance(msg, dict):
+        return False
+    reply = msg.get('reply_to_message')
+    if not isinstance(reply, dict):
+        return False
+    frm = reply.get('from')
+    frm_id = frm.get('id') if isinstance(frm, dict) else None
+    return frm_id == BOT_ID and str(reply.get('text') or '').startswith(FIND_MARKER)
+
+
+def _msg_gate(msg):
+    # -> (chat_id, gate_text or None); gate_text None means admin+private passed.
+    if not isinstance(msg, dict):
+        msg = {}
+    frm = msg.get('from') if isinstance(msg.get('from'), dict) else {}
+    from_id = frm.get('id')
+    chat = msg.get('chat') if isinstance(msg.get('chat'), dict) else {}
+    chat_id = chat.get('id')
+    if not is_admin_user(from_id):
+        return chat_id, TEXT_ADMIN
+    if not (chat.get('type') == 'private' and chat.get('id') == from_id):
+        return chat_id, TEXT_PRIVATE
+    return chat_id, None
+
+
+def handle_home_entry(msg) -> None:
+    chat_id, gate = _msg_gate(msg)
+    if gate is not None:
+        # /start admin gate in a private chat replies to the sender (private chat id == user id).
+        if gate == TEXT_ADMIN and isinstance(msg, dict) and isinstance(msg.get('chat'), dict) \
+                and msg['chat'].get('type') == 'private' and isinstance(msg.get('from'), dict) \
+                and msg['from'].get('id') is not None:
+            chat_id = msg['from'].get('id')
+        send_screen(chat_id, gate, None)
+    else:
+        send_screen(chat_id, *screen_home())
+
+
+def handle_find_reply(msg) -> None:
+    if not isinstance(msg, dict):
+        msg = {}
+    chat_id, gate = _msg_gate(msg)
+    if gate is not None:
+        send_screen(chat_id, gate, None)
+        return
+    prefix = (msg.get('text') if isinstance(msg.get('text'), str) else '').strip().lower()
+    prompt = msg.get('reply_to_message') if isinstance(msg.get('reply_to_message'), dict) else {}
+    prompt_id = prompt.get('message_id')
+
+    def _delete_prompt():
+        if prompt_id is not None:
+            try:
+                delete_message(chat_id, prompt_id)
+            except Exception as e:
+                logger.warning('hs delete prompt error=%s', type(e).__name__)
+
+    if PREFIX_RE.fullmatch(prefix) is None:
+        _delete_prompt()
+        send_screen(chat_id, *screen_search_invalid())
+        return
+    _delete_prompt()
+    try:
+        ctx = load_ctx('users', {})
+        send_screen(chat_id, *screen_users(ctx, 1, prefix))
+    except Exception as e:
+        logger.warning('hs find error=%s', type(e).__name__)
+        try:
+            send_screen(chat_id, *screen_error('❌ Router not reachable', retry_data=f'rf:usr:pre:{prefix}:p:1'))
+        except Exception:
+            pass
+
+
+def handle_update(update) -> bool:
+    matched = False
+    try:
+        if not isinstance(update, dict):
+            return False
+        if 'callback_query' in update:
+            matched = True
+            cq = update.get('callback_query')
+            handle_callback(cq if isinstance(cq, dict) else {})
+            return True
+        msg = update.get('message')
+        if not isinstance(msg, dict):
+            return False
+        raw = msg.get('text')
+        text = raw.strip() if isinstance(raw, str) else ''
+        if not text:
+            return False
+        if text == '/start':
+            matched = True
+            handle_home_entry(msg)
+            return True
+        if is_find_reply(msg):
+            matched = True
+            handle_find_reply(msg)
+            return True
+        frm = msg.get('from') if isinstance(msg.get('from'), dict) else {}
+        from_id = frm.get('id')
+        chat = msg.get('chat') if isinstance(msg.get('chat'), dict) else {}
+        if is_admin_user(from_id) and chat.get('type') == 'private' and chat.get('id') == from_id:
+            matched = True
+            send_screen(chat.get('id'), *screen_home())
+            return True
+        return False
+    except Exception as e:
+        logger.warning('hs update error=%s', type(e).__name__)
+        return matched

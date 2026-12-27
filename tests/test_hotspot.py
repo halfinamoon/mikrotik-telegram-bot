@@ -630,3 +630,45 @@ class TestMessagesAndSecret(unittest.TestCase):
         self.assertEqual(flat(self.sent[-1][2]), [{'text': '🔄 Try again', 'callback_data': 'rf:usr:pre:ab:p:1'}, {'text': '🏠 Home', 'callback_data': 'home'}])
         self.sent.clear(); self.assertTrue(hotspot.handle_update({'callback_query': {'id': 'q', 'data': 'bogus', 'from': {'id': 7}, 'message': {'message_id': 1, 'chat': {'id': 7, 'type': 'private'}}}}))
         self.assertEqual(self.sent, [])
+
+class TestAppWebhook(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ.update({'BOT_TOKEN': '123:TEST', 'ROUTER_HOST': 'x', 'ROUTER_PORT': '8728', 'ROUTER_USER': 'u', 'ROUTER_PASS': 'p', 'ADMIN_IDS': '7'})
+        import logging; logging.disable(logging.CRITICAL)
+        import app as botapp; cls.botapp = botapp; cls.client = botapp.app.test_client()
+
+    def test_health_and_secret(self):
+        self.assertEqual(self.client.get('/health').status_code, 200)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TELEGRAM_WEBHOOK_SECRET', None)
+            self.assertEqual(self.client.post('/123:TEST', json={'update_id': 1}).status_code, 403)
+        with patch.dict(os.environ, {'TELEGRAM_WEBHOOK_SECRET': 's3'}), \
+             patch.object(self.botapp.hotspot, 'handle_update', return_value=True) as hu:
+            self.assertEqual(self.client.post('/123:TEST', json={'update_id': 1}).status_code, 403)
+            self.assertEqual(self.client.post('/123:TEST', json={'update_id': 1}, headers={'X-Telegram-Bot-Api-Secret-Token': 'bad'}).status_code, 403)
+            self.assertEqual(hu.call_count, 0)
+            r = self.client.post('/123:TEST', json={'update_id': 2}, headers={'X-Telegram-Bot-Api-Secret-Token': 's3'})
+            self.assertEqual((r.status_code, r.get_json()), (200, {'ok': True})); self.assertEqual(hu.call_count, 1)
+
+    def test_start_and_no_legacy_surface(self):
+        sent = []
+        def fake_send(chat_id, text, rm=None): sent.append((chat_id, text)); return {'ok': True}
+        with patch.dict(os.environ, {'TELEGRAM_WEBHOOK_SECRET': 's3'}), \
+             patch.object(self.botapp.hotspot, 'send_screen', fake_send), \
+             patch.object(self.botapp.hotspot, 'answer_callback', lambda *a, **k: {'ok': True}), \
+             patch.object(self.botapp.hotspot, 'edit_message', lambda *a, **k: {'ok': True}):
+            admin = {'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}}
+            h = {'X-Telegram-Bot-Api-Secret-Token': 's3'}
+            r = self.client.post('/123:TEST', json={'update_id': 3, 'message': {**admin, 'text': '/start'}}, headers=h)
+            self.assertEqual((r.status_code, sent[-1]), (200, (7, '🤖 Hotspot Users')))
+            for legacy in ('📱 Devices', '/status', '/speed', '/devices', '/help', '/checklist', '/backup', '/logs', '/top5',
+                           '/traffic', '/firewall', 'block 1.2.3.4', 'terminal /system/resource', '/hotspot'):
+                sent.clear()
+                r = self.client.post('/123:TEST', json={'update_id': 4, 'message': {**admin, 'text': legacy}}, headers=h)
+                self.assertEqual((r.status_code, sent), (200, [(7, '🤖 Hotspot Users')]), legacy)
+            sent.clear()
+            r = self.client.post('/123:TEST', json={'update_id': 5, 'message': {'from': {'id': 8}, 'chat': {'id': 8, 'type': 'private'}, 'text': '/status'}}, headers=h)
+            self.assertEqual((r.status_code, sent), (200, []))
+        for gone in ('cmd_status', 'cmd_help', 'ADMIN_KB', 'KB', 'send_message', 'is_admin', 'format_bytes'):
+            self.assertFalse(hasattr(self.botapp, gone), gone)

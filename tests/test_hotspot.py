@@ -107,3 +107,76 @@ class TestConfigure(unittest.TestCase):
         for bad in ([], {}, None, '7'): self.assertFalse(hotspot.is_admin_user(bad))
         hotspot._cache['users'] = (0, 0, []); hotspot.configure(None, 'bad', set())
         self.assertEqual((hotspot.BOT_ID, hotspot._cache.get('users')), (0, None)); self.assertFalse(hotspot.is_admin_user(7))
+
+def flat(k):
+    return [b for row in k['inline_keyboard'] for b in row]
+
+def users_ctx(n=12, ts=0):
+    return {'users': [{'name': f'u{i:02d}', 'disabled': 'false'} for i in range(n)], 'users_ts': ts}
+
+def active_ctx(ts=0):
+    return {'active': [{'user': 'u00', 'address': '172.20.20.1', 'uptime': '5m'},
+                       {'user': 'u00', 'address': '172.20.20.2', 'uptime': '1h02m'},
+                       {'user': 'u01', 'address': '172.20.20.3', 'uptime': '40m'}], 'active_ts': ts}
+
+class TestListScreens(unittest.TestCase):
+    def test_home_and_prompt(self):
+        t, k = hotspot.screen_home()
+        self.assertEqual(t, '🤖 Hotspot Users')
+        self.assertEqual([[b['text'] for b in r] for r in k['inline_keyboard']], [['🔎 Search user'], ['👥 All users'], ['🟢 Active now']])
+        self.assertEqual([b['callback_data'] for b in flat(k)], ['find', 'usr:p:1', 'act:p:1'])
+        t, k = hotspot.screen_find_prompt()
+        self.assertEqual(t, hotspot.FIND_PROMPT); self.assertEqual(k, {'force_reply': True, 'input_field_placeholder': 'Name starts with…'})
+        ti, ki = hotspot.screen_search_invalid()
+        self.assertEqual(ti, 'Use letters and numbers only (max 24).'); self.assertEqual([b['callback_data'] for b in flat(ki)], ['home'])
+
+    def test_users_all(self):
+        ctx = users_ctx(); ctx['users'][11]['disabled'] = 'true'; ctx['users'].append({'name': 'x' * 25, 'disabled': 'false'})
+        t, k = hotspot.screen_users(ctx, 1)
+        self.assertEqual(t, '👥 All users — 13 users · Page 1 / 2\nNewest first · Updated 07:00 WIB')
+        rows = k['inline_keyboard']
+        self.assertEqual(rows[0], [{'text': '1. ' + 'x' * 25, 'disabled': {}}])           # name fails CODE_RE -> disabled
+        self.assertEqual(rows[1], [{'text': '2. ⛔ u11', 'callback_data': 'u:u11:u:1'}])
+        self.assertEqual(rows[2][0]['callback_data'], 'u:u10:u:1')
+        self.assertEqual(rows[10], [{'text': '1 / 2', 'disabled': {}}, {'text': '▶', 'callback_data': 'usr:p:2'}, {'text': '⏭', 'callback_data': 'usr:p:2'}])
+        self.assertEqual([b['callback_data'] for b in rows[11]], ['find', 'rf:usr:p:1', 'home'])
+        t2, k2 = hotspot.screen_users(ctx, 2)
+        self.assertIn('Page 2 / 2', t2)
+        self.assertEqual((k2['inline_keyboard'][0][0]['text'], k2['inline_keyboard'][0][0]['callback_data']), ('11. u02', 'u:u02:u:2'))
+        self.assertEqual([b['text'] for b in k2['inline_keyboard'][3]], ['⏮', '◀', '2 / 2'])
+        self.assertEqual([b['text'] for b in k2['inline_keyboard'][4]], ['🔎 Search', '🔄 Refresh', '🏠 Home'])
+        t0, k0 = hotspot.screen_users({'users': [], 'users_ts': 0}, 1)
+        self.assertEqual(t0, '👥 No users yet.'); self.assertEqual([b['callback_data'] for b in flat(k0)], ['rf:usr:p:1', 'home'])
+        self.assertIn('1,234 users · Page 1 / 124', hotspot.screen_users(users_ctx(1234), 1)[0])
+
+    def test_users_search(self):
+        ctx = users_ctx()
+        ctx['users'] += [{'name': 'ab1', 'disabled': 'false'}, {'name': 'ab2', 'disabled': 'true'}, {'name': 'zz9', 'disabled': 'false'}]
+        t, k = hotspot.screen_users(ctx, 1, 'ab')
+        self.assertEqual(t, '🔎 "ab" — 2 users · Page 1 / 1\nUpdated 07:00 WIB')
+        rows = k['inline_keyboard']
+        self.assertEqual((rows[0][0]['text'], rows[0][0]['callback_data']), ('1. ⛔ ab2', 'u:ab2:s:ab:1'))
+        self.assertEqual((rows[1][0]['text'], rows[1][0]['callback_data']), ('2. ab1', 'u:ab1:s:ab:1'))
+        self.assertEqual([b['callback_data'] for b in rows[-1]], ['find', 'rf:usr:pre:ab:p:1', 'home'])
+        tn, kn = hotspot.screen_users(ctx, 1, 'qq')
+        self.assertEqual(tn, '🔎 No users starting "qq".'); self.assertEqual([b['callback_data'] for b in flat(kn)], ['find', 'usr:p:1', 'home'])
+
+    def test_online(self):
+        t, k = hotspot.screen_online(active_ctx(), 1)
+        self.assertEqual(t, '🟢 Active now — 3 online · Page 1 / 1\nUpdated 07:00 WIB')
+        rows = k['inline_keyboard']
+        self.assertEqual((rows[0][0]['text'], rows[0][0]['callback_data']), ('1. u00 - (5m)', 'u:u00:a:1'))
+        self.assertEqual(rows[1][0]['text'], '2. u00 - (1h02m)')                       # second session, same name
+        self.assertEqual((rows[2][0]['text'], rows[2][0]['callback_data']), ('3. u01 - (40m)', 'u:u01:a:1'))
+        self.assertEqual([b['callback_data'] for b in rows[3]], ['find', 'rf:act:p:1', 'home'])
+        odd = {'active': [{'user': 'u00', 'address': '1.1.1.1', 'uptime': '5m'}, {'user': 'BAD NAME', 'address': '2.2.2.2', 'uptime': '1h02m'},
+                          {'user': 'u02', 'address': '3.3.3.3', 'uptime': ''}], 'active_ts': 0}
+        _, ko = hotspot.screen_online(odd, 1)
+        self.assertEqual(ko['inline_keyboard'][0], [{'text': '1. BAD NAME - (1h02m)', 'disabled': {}}])
+        self.assertEqual(ko['inline_keyboard'][2][0]['text'], '3. u02 - (—)')
+        t0, k0 = hotspot.screen_online({'active': [], 'active_ts': 0}, 1)
+        self.assertEqual(t0, '🟢 No one is online right now.'); self.assertEqual([b['callback_data'] for b in flat(k0)], ['rf:act:p:1', 'home'])
+
+    def test_finalize_guard(self):
+        t, k = hotspot._finalize('x' * 5000, {'inline_keyboard': []})
+        self.assertEqual(t, '⚠️ Screen too long — open a smaller list.'); self.assertEqual([b['callback_data'] for b in flat(k)], ['home'])

@@ -216,6 +216,70 @@ def _pager_row(page, pages, make_data):
     return row
 
 
+def screen_home():
+    return _finalize('🤖 Hotspot Users', kb([[btn('🔎 Search user', 'find')], [btn('👥 All users', 'usr:p:1')], [btn('🟢 Active now', 'act:p:1')]]))
+
+
+def screen_find_prompt():
+    return FIND_PROMPT, {'force_reply': True, 'input_field_placeholder': FIND_PLACEHOLDER}
+
+
+def screen_search_invalid():
+    return _finalize('Use letters and numbers only (max 24).', kb([[btn('🏠 Home', 'home')]]))
+
+
+def screen_search_empty(prefix):
+    return _finalize(f'🔎 No users starting "{esc(prefix)}".', kb([[btn('🔎 Search', 'find'), btn('👥 All users', 'usr:p:1'), btn('🏠 Home', 'home')]]))
+
+
+def screen_users(ctx, page, prefix=None):
+    rows = ctx.get('users') or []
+    ordered = list(reversed(filter_users(rows, prefix) if prefix is not None else list(rows)))
+    if not ordered:
+        if prefix is not None:
+            return screen_search_empty(prefix)
+        return _finalize('👥 No users yet.', kb([[btn('🔄 Refresh', 'rf:usr:p:1'), btn('🏠 Home', 'home')]]))
+    items, page, pages, total = page_slice(ordered, page)
+    if prefix is None:
+        header = f'👥 All users — {total:,} users · Page {page} / {pages}\nNewest first · Updated {fmt_wib(ctx.get("users_ts", 0))} WIB'
+        own = lambda p: f'usr:p:{p}'
+    else:
+        header = f'🔎 "{esc(prefix)}" — {total:,} users · Page {page} / {pages}\nUpdated {fmt_wib(ctx.get("users_ts", 0))} WIB'
+        own = lambda p: f'usr:pre:{prefix}:p:{p}'
+    rows_out = []
+    for i, row in enumerate(items, start=(page - 1) * PAGE_SIZE + 1):
+        name = str(row.get('name') or '')
+        label = f'{i}. {"⛔ " if to_bool(row.get("disabled")) else ""}{name}'
+        if CODE_RE.fullmatch(name):
+            rows_out.append([btn(label, f'u:{name}:u:{page}' if prefix is None else f'u:{name}:s:{prefix}:{page}')])
+        else:
+            rows_out.append([btn(label, disabled=True)])
+    if pages > 1:
+        rows_out.append(_pager_row(page, pages, own))
+    rows_out.append([btn('🔎 Search', 'find'), btn('🔄 Refresh', f'rf:{own(page)}'), btn('🏠 Home', 'home')])
+    return _finalize(header, kb(rows_out))
+
+
+def screen_online(ctx, page):
+    rows = sorted(ctx.get('active') or [], key=lambda r: (str(r.get('user') or ''), str(r.get('address') or '')))
+    if not rows:
+        return _finalize('🟢 No one is online right now.', kb([[btn('🔄 Refresh', 'rf:act:p:1'), btn('🏠 Home', 'home')]]))
+    items, page, pages, total = page_slice(rows, page)
+    header = f'🟢 Active now — {total:,} online · Page {page} / {pages}\nUpdated {fmt_wib(ctx.get("active_ts", 0))} WIB'
+    rows_out = []
+    for i, row in enumerate(items, start=(page - 1) * PAGE_SIZE + 1):
+        user = str(row.get('user') or '')
+        label = f'{i}. {user} - ({fmt_uptime(row.get("uptime")) or "—"})'
+        if CODE_RE.fullmatch(user):
+            rows_out.append([btn(label, f'u:{user}:a:{page}')])
+        else:
+            rows_out.append([btn(label, disabled=True)])
+    if pages > 1:
+        rows_out.append(_pager_row(page, pages, lambda p: f'act:p:{p}'))
+    rows_out.append([btn('🔎 Search', 'find'), btn('🔄 Refresh', f'rf:act:p:{page}'), btn('🏠 Home', 'home')])
+    return _finalize(header, kb(rows_out))
+
+
 POOL = None
 BOT_TOKEN = ''
 ADMIN_IDS = set()

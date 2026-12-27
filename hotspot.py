@@ -119,3 +119,95 @@ def fmt_mb(n) -> str:
     if size >= 1024 ** 3:
         return f"{size / 1024 ** 3:.1f} GB"
     return f"{size / 1024 ** 2:.1f} MB"
+
+
+def _page_num(s):
+    return int(s) if 1 <= len(s) <= 5 and s.isascii() and s.isdigit() else None
+
+
+def _parse_origin(parts):
+    if parts == ["h"]:
+        return "h"
+    if len(parts) == 2 and parts[0] in ("a", "u") and _page_num(parts[1]) is not None:
+        return ":".join(parts)
+    if len(parts) == 3 and parts[0] == "k" and PACKAGE_RE.fullmatch(parts[1]) and _page_num(parts[2]) is not None:
+        return ":".join(parts)
+    if len(parts) == 3 and parts[0] == "s":
+        prefix = parts[1].lower()
+        if PREFIX_RE.fullmatch(prefix) and _page_num(parts[2]) is not None:
+            return f"s:{prefix}:{parts[2]}"
+    return None
+
+
+def _parse_plain(data):
+    parts = data.split(":")
+    head = parts[0]
+    if len(parts) == 1 and head in ("home", "pkg", "newmenu", "find"):
+        return {"cmd": head}
+    if head in ("act", "usr") and len(parts) == 3 and parts[1] == "p":
+        page = _page_num(parts[2])
+        return {"cmd": head, "page": page} if page is not None else None
+    if head == "usr" and len(parts) == 5 and parts[3] == "p":
+        page = _page_num(parts[4])
+        if page is None:
+            return None
+        if parts[1] == "pkg" and PACKAGE_RE.fullmatch(parts[2]):
+            return {"cmd": "usr_pkg", "pkg": parts[2], "page": page}
+        if parts[1] == "pre":
+            prefix = parts[2].lower()
+            if PREFIX_RE.fullmatch(prefix):
+                return {"cmd": "usr_pre", "prefix": prefix, "page": page}
+        return None
+    if head == "new" and len(parts) == 3 and parts[1] == "pk" and PACKAGE_RE.fullmatch(parts[2]):
+        return {"cmd": "new_pk", "pkg": parts[2]}
+    if head == "new" and len(parts) in (4, 5) and parts[1] == "go":
+        if not PACKAGE_RE.fullmatch(parts[2]) or parts[3] not in COUNTS:
+            return None
+        if len(parts) == 5 and parts[4] != "m":
+            return None
+        return {"cmd": "new_go", "pkg": parts[2], "count": int(parts[3]), "variant": "m" if len(parts) == 5 else None}
+    if head == "u" and len(parts) >= 3 and CODE_RE.fullmatch(parts[1]):
+        origin = _parse_origin(parts[2:])
+        return {"cmd": "detail", "code": parts[1], "origin": origin} if origin is not None else None
+    if head in ("kick", "dis", "en", "del") and len(parts) >= 3 and CODE_RE.fullmatch(parts[1]):
+        origin = _parse_origin(parts[2:])
+        return {"cmd": head, "code": parts[1], "origin": origin} if origin is not None else None
+    if head == "delyes" and len(parts) >= 4 and CODE_RE.fullmatch(parts[1]) and ID_RE.fullmatch(parts[2]):
+        origin = _parse_origin(parts[3:])
+        return {"cmd": "delyes", "code": parts[1], "id": parts[2], "origin": origin} if origin is not None else None
+    return None
+
+
+_RF_ALLOWED = {"home", "act", "usr", "usr_pkg", "usr_pre", "pkg", "detail"}
+
+
+def parse_callback(data) -> dict | None:
+    if not isinstance(data, str):
+        return None
+    try:
+        if len(data.encode("utf-8")) > 64:
+            return None
+    except (UnicodeEncodeError, ValueError):
+        return None
+    if data.startswith("rf:"):
+        parsed = _parse_plain(data[3:])
+        if parsed is None or parsed["cmd"] not in _RF_ALLOWED:
+            return None
+        parsed["refresh"] = True
+        return parsed
+    return _parse_plain(data)
+
+
+def origin_to_callback(origin: str) -> str:
+    parts = origin.split(":") if isinstance(origin, str) else []
+    if parts == ["h"]:
+        return "home"
+    if len(parts) == 2 and parts[0] == "a":
+        return f"act:p:{parts[1]}"
+    if len(parts) == 2 and parts[0] == "u":
+        return f"usr:p:{parts[1]}"
+    if len(parts) == 3 and parts[0] == "k":
+        return f"usr:pkg:{parts[1]}:p:{parts[2]}"
+    if len(parts) == 3 and parts[0] == "s":
+        return f"usr:pre:{parts[1]}:p:{parts[2]}"
+    return "home"

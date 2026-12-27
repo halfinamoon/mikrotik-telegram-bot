@@ -369,5 +369,31 @@ class TestRouterHelpers(unittest.TestCase):
         with self.assertRaises(hotspot.RouterError): hotspot.load_ctx('home', {})
 
 
+class TestTransport(unittest.TestCase):
+    def test_tg_error_paths_and_no_raise(self):
+        import requests
+        hotspot.configure(None, '123:TEST', {7})
+        with patch('hotspot.requests.post', side_effect=requests.ConnectionError('https://api.telegram.org/bot123:TEST/secret')):
+            r = hotspot.tg('editMessageText', {}, 10)
+            self.assertEqual(r, {'ok': False, 'description': 'ConnectionError'})   # no token/url in description
+        class Resp:
+            status_code = 400
+            def json(self): return {'ok': False, 'description': 'Bad Request: message is not modified'}
+        with patch('hotspot.requests.post', return_value=Resp()):
+            self.assertEqual(hotspot.edit_message(1, 2, 't', None)['description'], 'Bad Request: message is not modified')
+
+    def test_payload_shapes_and_limits(self):
+        seen = []
+        def fake_post(url, json=None, timeout=None):
+            seen.append((url, json, timeout)); return type('R', (), {'status_code': 200, 'json': lambda s: {'ok': True}})()
+        with patch('hotspot.requests.post', fake_post):
+            hotspot.answer_callback('q1', 'x' * 500)
+            hotspot.edit_message(5, 6, 'hi', {'inline_keyboard': []})
+            hotspot.delete_message(5, 6)
+        self.assertTrue(seen[0][0].endswith('/answerCallbackQuery')); self.assertEqual(len(seen[0][1]['text']), 200)
+        self.assertEqual(seen[1][1]['parse_mode'], 'HTML'); self.assertEqual(seen[1][2], 10)
+        self.assertEqual(seen[2][2], 5)
+
+
 if __name__ == '__main__':
     unittest.main()

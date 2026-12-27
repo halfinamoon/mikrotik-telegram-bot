@@ -2,12 +2,16 @@
 import hashlib
 import hmac
 import html
+import logging
 import re
+import requests
 import time
 from datetime import datetime, timedelta, timezone
 from routeros_api.exceptions import (FatalRouterOsApiError, RouterOsApiCommunicationError,
                                      RouterOsApiConnectionClosedError, RouterOsApiConnectionError,
                                      RouterOsApiFatalCommunicationError, RouterOsApiParsingError)
+
+logger = logging.getLogger(__name__)
 
 ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 PAGE_SIZE = 10
@@ -728,3 +732,57 @@ def load_ctx(screen, parsed, refresh=False):
     elif screen == 'created':
         pass
     return ctx
+
+
+def tg(method, payload, timeout=10) -> dict:
+    try:
+        resp = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", json=payload, timeout=timeout)
+    except Exception as e:
+        description = type(e).__name__
+        logger.warning("tg %s failed: %s", method, description)
+        return {'ok': False, 'description': description}
+    status = resp.status_code
+    try:
+        body = resp.json()
+    except Exception:
+        body = None
+    if status != 200:
+        if isinstance(body, dict) and 'description' in body:
+            logger.warning("tg %s failed: %s", method, body.get('description'))
+            return body
+        description = f'HTTP {status}'
+        logger.warning("tg %s failed: %s", method, description)
+        return {'ok': False, 'description': description}
+    if not isinstance(body, dict):
+        description = f'HTTP {status}'
+        logger.warning("tg %s failed: %s", method, description)
+        return {'ok': False, 'description': description}
+    if body.get('ok') is not True:
+        logger.warning("tg %s failed: %s", method, body.get('description', f'HTTP {status}'))
+    return body
+
+
+def answer_callback(cq_id, text=None) -> dict:
+    payload = {'callback_query_id': cq_id}
+    if text is not None:
+        payload['text'] = str(text)[:200]
+    return tg('answerCallbackQuery', payload, timeout=5)
+
+
+def edit_message(chat_id, msg_id, text, keyboard=None) -> dict:
+    payload = {'chat_id': chat_id, 'message_id': msg_id, 'text': text, 'parse_mode': 'HTML'}
+    if keyboard is not None:
+        payload['reply_markup'] = keyboard
+    return tg('editMessageText', payload, timeout=10)
+
+
+def send_screen(chat_id, text, reply_markup=None) -> dict:
+    payload = {'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'}
+    if reply_markup is not None:
+        payload['reply_markup'] = reply_markup
+    return tg('sendMessage', payload, timeout=10)
+
+
+def delete_message(chat_id, msg_id) -> dict:
+    payload = {'chat_id': chat_id, 'message_id': msg_id}
+    return tg('deleteMessage', payload, timeout=5)

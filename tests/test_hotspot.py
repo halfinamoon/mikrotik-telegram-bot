@@ -610,5 +610,35 @@ class TestUpdateAndSecret(unittest.TestCase):
         self.assertFalse(hotspot.is_find_reply({**ok, 'reply_to_message': {**prompt, 'text': 'some other bot message'}}))
 
 
+class TestAppWebhook(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        for k, v in {'BOT_TOKEN': '123:TEST', 'ROUTER_HOST': 'x', 'ROUTER_PORT': '8728', 'ROUTER_USER': 'u', 'ROUTER_PASS': 'p', 'ADMIN_IDS': '7'}.items():
+            os.environ.setdefault(k, v)
+        import logging; logging.disable(logging.CRITICAL)
+        import app as botapp; cls.botapp = botapp; cls.client = botapp.app.test_client()
+
+    def test_health_open_and_secret_required(self):
+        self.assertEqual(self.client.get('/health').status_code, 200)
+        with patch.dict(os.environ, {'TELEGRAM_WEBHOOK_SECRET': 's3'}):
+            r = self.client.post('/123:TEST', json={'update_id': 1}); self.assertEqual(r.status_code, 403)
+            with patch.object(self.botapp.hotspot, 'handle_update', return_value=False) as hu:
+                r2 = self.client.post('/123:TEST', json={'update_id': 1}, headers={'X-Telegram-Bot-Api-Secret-Token': 'bad'}); self.assertEqual(r2.status_code, 403); hu.assert_not_called()
+                with patch.object(self.botapp, 'send_message', lambda *a, **k: None):
+                    r3 = self.client.post('/123:TEST', json={'update_id': 1, 'message': {'text': '/help', 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}}}, headers={'X-Telegram-Bot-Api-Secret-Token': 's3'})
+                self.assertEqual(r3.status_code, 200); hu.assert_called_once()
+            with patch.object(self.botapp.hotspot, 'handle_update', return_value=True) as hu2:
+                r4 = self.client.post('/123:TEST', json={'update_id': 2}, headers={'X-Telegram-Bot-Api-Secret-Token': 's3'})
+            self.assertEqual((r4.status_code, r4.get_json()), (200, {'ok': True}))
+
+    def test_admin_kb_help_and_fail_closed(self):
+        labels = [b['text'] for row in self.botapp.ADMIN_KB['keyboard'] for b in row]
+        self.assertIn('🎟️ Voucher', labels); self.assertIn('👥 Hotspot', labels)
+        self.assertIn('👥 Hotspot', self.botapp.cmd_help(7)); self.assertNotIn('Hotspot', self.botapp.cmd_help(99))
+        with patch.object(self.botapp, 'ADMIN_IDS', set()):
+            self.assertFalse(self.botapp.is_admin(7))
+        self.assertTrue(self.botapp.is_admin(7))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -7,6 +7,7 @@ from flask import Flask, request, jsonify
 import requests
 import os
 import logging
+import hotspot
 from routeros_api import RouterOsApiPool
 
 # ============== Configuration ==============
@@ -39,6 +40,8 @@ except Exception as e:
     logger.error(f"RouterOS API error: {e}")
     pool = None
 
+hotspot.configure(pool, BOT_TOKEN, ADMIN_IDS)
+
 # ============== Keyboards ==============
 KB = {
     'keyboard': [
@@ -62,6 +65,7 @@ ADMIN_KB = {
     ],
     'resize_keyboard': True
 }
+ADMIN_KB['keyboard'].insert(1, [{'text': '🎟️ Voucher'}, {'text': '👥 Hotspot'}])
 
 # ============== Helpers ==============
 def format_bytes(b):
@@ -74,7 +78,7 @@ def format_bytes(b):
 
 def is_admin(chat_id):
     """Check if user is admin"""
-    return not ADMIN_IDS or chat_id in ADMIN_IDS
+    return bool(ADMIN_IDS) and chat_id in ADMIN_IDS
 
 def send_message(chat_id, text, keyboard=None):
     """Send Telegram message"""
@@ -537,6 +541,7 @@ def cmd_help(chat_id):
         msg += "🔒 Block/Unblock IP\n"
         msg += "💻 Terminal - Run commands\n"
         msg += "📋 Checklist - Daily health check\n\n"
+        for line in hotspot.HELP_LINES: msg += line + "\n"
         msg += "Format:\n"
         msg += "block 192.168.1.100\n"
         msg += "terminal /system/resource\n"
@@ -546,11 +551,17 @@ def cmd_help(chat_id):
 @app.route(f'/{BOT_TOKEN}', methods=['POST'])
 def webhook():
     """Main webhook handler"""
+    if not hotspot.verify_secret(request.headers.get('X-Telegram-Bot-Api-Secret-Token')):
+        logger.warning("Webhook secret rejected")
+        return jsonify({'ok': False}), 403
     try:
         update = request.get_json(force=True)
     except:
         return jsonify({'ok': False})
-    
+
+    if hotspot.handle_update(update):
+        return jsonify({'ok': True})
+
     # Safety checks
     if 'message' not in update:
         return jsonify({'ok': True})

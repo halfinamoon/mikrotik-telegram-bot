@@ -211,3 +211,192 @@ def origin_to_callback(origin: str) -> str:
     if len(parts) == 3 and parts[0] == "s":
         return f"usr:pre:{parts[1]}:p:{parts[2]}"
     return "home"
+
+
+def btn(text, data=None, style=None, disabled=False) -> dict:
+    assert style in (None, "primary", "success", "danger")
+    if disabled:
+        return {"text": text, "disabled": {}}
+    out = {"text": text}
+    if data is not None:
+        assert isinstance(data, str) and data and data.isascii() and len(data.encode("utf-8")) <= 64
+        out["callback_data"] = data
+    if style is not None:
+        out["style"] = style
+    return out
+
+
+def kb(rows) -> dict:
+    assert all(len(row) <= 12 for row in rows)
+    assert sum(len(row) for row in rows) <= 300
+    return {"inline_keyboard": rows}
+
+
+def page_slice(rows, page, size=10):
+    total = len(rows)
+    pages = max(1, (total + size - 1) // size)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = max(1, min(page, pages))
+    start = (page - 1) * size
+    return list(rows[start:start + size]), page, pages, total
+
+
+def filter_users(rows, kind, value) -> list:
+    if kind == "pkg":
+        return [r for r in rows if r.get("profile") == value]
+    if kind == "pre":
+        prefix = str(value or "").lower()
+        return [r for r in rows if str(r.get("name") or "").startswith(prefix)]
+    return []
+
+
+def _finalize(text, kb_):
+    if len(text) > 4096:
+        return "⚠️ Screen too long — open a smaller list.", kb([[btn("🏠 Menu", "home")]])
+    return text, kb_
+
+
+def _oldest_ts(ctx, *keys):
+    vals = [ctx[k] for k in keys if ctx.get(k) is not None]
+    return min(vals) if vals else ctx.get("now_ts", 0)
+
+
+def _pager_row(page, pages, make_data):
+    row = []
+    if page > 1:
+        row.append(btn("⏮", make_data(1)))
+        row.append(btn("◀", make_data(page - 1)))
+    row.append(btn(f"{page} / {pages}", disabled=True))
+    if page < pages:
+        row.append(btn("▶", make_data(page + 1)))
+        row.append(btn("⏭", make_data(pages)))
+    return row
+
+
+def _profile_display(row) -> str:
+    profile = str(row.get("profile") or "—")
+    return profile[:18] + "…" if len(profile) > 18 else profile
+
+
+def screen_empty(kind, value):
+    if kind == "act":
+        return _finalize("🟢 No one is online right now.", kb([[btn("🏠 Menu", "home")]]))
+    if kind == "pkg":
+        text = f"👥 No users in package {esc(value)}."
+        rows = [[btn("👥 All users", "usr:p:1"), btn("🏠 Menu", "home")]]
+        return _finalize(text, kb(rows))
+    if kind == "pre":
+        text = f'🔎 No users starting "{esc(value)}".'
+        rows = [[btn("👥 All users", "usr:p:1"), btn("🏠 Menu", "home")]]
+        return _finalize(text, kb(rows))
+    return _finalize("👥 No users yet.", kb([[btn("🏠 Menu", "home")]]))
+
+
+def screen_home(ctx):
+    users = ctx.get("users") or []
+    active = ctx.get("active") or []
+    profiles = ctx.get("profiles") or []
+    updated = fmt_wib(_oldest_ts(ctx, "users_ts", "profiles_ts", "active_ts"))
+    text = f"👥 Hotspot\n{len(users)} users · {len(active)} online · {len(profiles)} packages\nUpdated {updated} WIB"
+    rows = [
+        [btn(f"🟢 Online · {len(active)}", "act:p:1"), btn(f"👥 All users · {len(users)}", "usr:p:1")],
+        [btn(f"📦 Packages · {len(profiles)}", "pkg"), btn("🎟️ Make voucher", "newmenu")],
+        [btn("🔄 Refresh", "rf:home")],
+    ]
+    return _finalize(text, kb(rows))
+
+
+def screen_online(ctx, page):
+    rows_data = sorted(ctx.get("active") or [], key=lambda r: (str(r.get("user") or ""), str(r.get("address") or "")))
+    if not rows_data:
+        return screen_empty("act", "")
+    page_rows, page, pages, total = page_slice(rows_data, page)
+    text = f"🟢 Online now — {total} · Page {page} / {pages}\nUpdated {fmt_wib(ctx.get('active_ts', 0))} WIB"
+    rows = []
+    for idx, row in enumerate(page_rows):
+        global_i = (page - 1) * PAGE_SIZE + idx + 1
+        user = str(row.get("user") or "")
+        label = f"{global_i}. {user} · {fmt_uptime(row.get('uptime'))}"
+        rows.append([btn(label, f"u:{user[:24]}:a:{page}")])
+    if pages > 1:
+        rows.append(_pager_row(page, pages, lambda p: f"act:p:{p}"))
+    rows.append([btn("🔄 Refresh", f"rf:act:p:{page}"), btn("🏠 Menu", "home")])
+    return _finalize(text, kb(rows))
+
+
+def screen_users(ctx, page, kind=None, value=None):
+    all_rows = ctx.get("users") or []
+    prefix = str(value or "").lower() if kind == "pre" else value
+    if kind == "pkg":
+        filtered = filter_users(all_rows, "pkg", value)
+    elif kind == "pre":
+        filtered = filter_users(all_rows, "pre", prefix)
+    elif kind is None:
+        filtered = list(all_rows)
+    else:
+        filtered = []
+    ordered = list(reversed(filtered))
+    if not ordered:
+        if kind in ("pkg", "pre"):
+            return screen_empty(kind, prefix if kind == "pre" else value)
+        return _finalize("👥 No users yet.", kb([[btn("🏠 Menu", "home")]]))
+    page_rows, page, pages, total = page_slice(ordered, page)
+    updated = fmt_wib(ctx.get("users_ts", 0))
+    if kind == "pkg":
+        header = f"👥 Package: {esc(value)} — {total} · Page {page} / {pages}\nUpdated {updated} WIB"
+        own = lambda p: f"usr:pkg:{value}:p:{p}"
+        row_data = lambda code: f"u:{code}:k:{value}:{page}"
+    elif kind == "pre":
+        header = f'🔎 Users starting "{esc(prefix)}" — {total} · Page {page} / {pages}\nUpdated {updated} WIB'
+        own = lambda p: f"usr:pre:{prefix}:p:{p}"
+        row_data = lambda code: f"u:{code}:s:{prefix}:{page}"
+    else:
+        header = f"👥 Hotspot users — {total} · Page {page} / {pages}\nNewest first · Updated {updated} WIB"
+        own = lambda p: f"usr:p:{p}"
+        row_data = lambda code: f"u:{code}:u:{page}"
+    rows = []
+    for idx, row in enumerate(page_rows):
+        global_i = (page - 1) * PAGE_SIZE + idx + 1
+        name = str(row.get("name") or "")
+        label = f"{global_i}. {name} · {_profile_display(row)} · {short_comment(row)}"
+        rows.append([btn(label, row_data(name[:24]))])
+    if pages > 1:
+        rows.append(_pager_row(page, pages, own))
+    rows.append([btn("🔎 Find", "find"), btn("🔄 Refresh", f"rf:{own(page)}"), btn("🏠 Menu", "home")])
+    return _finalize(header, kb(rows))
+
+
+def screen_packages(ctx):
+    profiles = ctx.get("profiles") or []
+    counts = {}
+    for user in ctx.get("users") or []:
+        profile = user.get("profile")
+        if profile:
+            counts[profile] = counts.get(profile, 0) + 1
+    entries = []
+    invalid_lines = []
+    for prof in profiles:
+        name = str(prof.get("name") or "")
+        count = counts.get(name, 0)
+        entries.append((count, name, prof))
+    entries.sort(key=lambda e: (-e[0], e[1]))
+    rows = []
+    for count, name, prof in entries:
+        if not PACKAGE_RE.fullmatch(name):
+            invalid_lines.append(esc(name))
+            continue
+        label = f"{name} · {count}"
+        if not eligible(profile_validity(prof.get("on-login"))):
+            label += " · validity unknown"
+        if count > 0:
+            rows.append([btn(label, f"usr:pkg:{name}:p:1")])
+        else:
+            rows.append([btn(label, disabled=True)])
+    updated = fmt_wib(_oldest_ts(ctx, "users_ts", "profiles_ts"))
+    lines = [f"📦 Packages — {len(profiles)}", f"Tap a package to see its users · Updated {updated} WIB"]
+    lines.extend(invalid_lines)
+    rows.append([btn("🔄 Refresh", "rf:pkg"), btn("🏠 Menu", "home")])
+    return _finalize("\n".join(lines), kb(rows))

@@ -95,5 +95,64 @@ class TestParse(unittest.TestCase):
             self.assertIsNone(pc(bad), bad)
 
 
+def make_ctx(n_users=12, n_active=11):
+    users = [{'name': f'u{i:02d}', 'profile': '4000-24Jam' if i % 2 else 'free-2M',
+              'comment': 'vc-tg-27.12.26' if i % 3 else '', 'disabled': 'false'} for i in range(n_users)]
+    active = [{'user': u['name'], 'address': f'172.20.20.{i+1}', 'uptime': '5m'} for i, u in enumerate(users[:n_active])]
+    profs = [{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'rate-limit': '4M/4M', 'shared-users': '1'},
+             {'name': 'free-2M', 'on-login': ':put (",,0,,,noexp,")', 'rate-limit': '2M/2M', 'shared-users': '1'},
+             {'name': 'default', 'on-login': '', 'rate-limit': '', 'shared-users': '1'}]
+    return {'users': users, 'profiles': profs, 'active': active, 'users_ts': 0, 'profiles_ts': 0, 'active_ts': 0, 'now_ts': 0}
+
+class TestListScreens(unittest.TestCase):
+    def test_btn_and_kb_rules(self):
+        b = hotspot.btn('🦵 Kick', disabled=True)
+        self.assertEqual(b, {'text': '🦵 Kick', 'disabled': {}})
+        self.assertEqual(hotspot.btn('x', 'a' * 64)['callback_data'], 'a' * 64)
+        with self.assertRaises(AssertionError): hotspot.btn('x', 'a' * 65)
+        with self.assertRaises(AssertionError): hotspot.btn('x', 'y', style='red')
+        with self.assertRaises(AssertionError): hotspot.kb([[hotspot.btn('x', 'a')] * 13])
+
+    def test_home(self):
+        text, k = hotspot.screen_home(make_ctx())
+        self.assertIn('👥 Hotspot', text); self.assertIn('12 users', text); self.assertIn('Updated 07:00 WIB', text)
+        datas = [b['callback_data'] for row in k['inline_keyboard'] for b in row]
+        for d in ('act:p:1', 'usr:p:1', 'pkg', 'newmenu', 'rf:home'): self.assertIn(d, datas)
+
+    def test_online_paging_and_rows(self):
+        text, k = hotspot.screen_online(make_ctx(), 1)
+        self.assertIn('Online now — 11 · Page 1 / 2', text)
+        flat = [b for r in k['inline_keyboard'] for b in r]
+        row_btns = [b for b in flat if b.get('callback_data', '').startswith('u:')]
+        self.assertEqual(len(row_btns), 10)
+        self.assertEqual((row_btns[0]['text'], row_btns[0]['callback_data']), ('1. u00 · 5m', 'u:u00:a:1'))
+        nav = [b['text'] for b in flat if b['text'] in ('⏮', '◀', '▶', '⏭') or b['text'].endswith(' / 2')]
+        self.assertEqual(nav, ['1 / 2', '▶', '⏭'])                    # ⏮ ◀ hidden on page 1
+        self.assertEqual([b for b in flat if b['text'] == '1 / 2'][0]['disabled'], {})
+        text2, k2 = hotspot.screen_online(make_ctx(), 2)               # page 2: 1 row, numbered 11
+        flat2 = [b for r in k2['inline_keyboard'] for b in r]
+        self.assertEqual((flat2[0]['text'], flat2[0]['callback_data']), ('11. u10 · 5m', 'u:u10:a:2'))
+        self.assertEqual([b['text'] for b in flat2 if b['text'] in ('⏮', '◀', '▶', '⏭')], ['⏮', '◀'])   # ▶ ⏭ hidden
+        t0, k0 = hotspot.screen_online({**make_ctx(0, 0)}, 1)          # zero rows -> empty template
+        self.assertIn('No one is online', t0)
+        self.assertEqual([b['callback_data'] for r in k0['inline_keyboard'] for b in r], ['home'])
+
+    def test_users_filters_and_disabled_pkg(self):
+        ctx = make_ctx()
+        t, k = hotspot.screen_users(ctx, 1)
+        self.assertIn('Page 1 / 2', t); self.assertIn('Newest first', t)
+        self.assertIn('🔎 Find', str(k)); self.assertEqual(k['inline_keyboard'][0][0]['callback_data'], 'u:u11:u:1')
+        tp, kp = hotspot.screen_users(ctx, 1, 'pkg', 'free-2M')
+        self.assertIn('Package: free-2M — 6', tp); self.assertEqual(kp['inline_keyboard'][0][0]['callback_data'], 'u:u10:k:free-2M:1')
+        tpre, _ = hotspot.screen_users(ctx, 1, 'pre', 'u0')
+        self.assertIn('Users starting "u0" — 10', tpre)
+        ctx['profiles'].append({'name': 'empty-pkg', 'on-login': ':put (",,0,,,noexp,")', 'shared-users': '1'})
+        tp2, kp2 = hotspot.screen_packages(ctx)
+        flat = [b for row in kp2['inline_keyboard'] for b in row]
+        dis = [b for b in flat if b['text'].startswith('empty-pkg')]
+        self.assertEqual(dis[0], {'text': 'empty-pkg · 0', 'disabled': {}})
+        self.assertIn('usr:pkg:4000-24Jam:p:1', [b.get('callback_data') for b in flat])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,4 +1,6 @@
 import unittest, hotspot
+from unittest.mock import patch
+from routeros_api.exceptions import RouterOsApiCommunicationError, RouterOsApiConnectionError, RouterOsApiParsingError
 
 class TestPure1(unittest.TestCase):
     def test_to_bool(self):
@@ -242,6 +244,129 @@ class TestMoreScreens(unittest.TestCase):
         self.assertIn('👥 All users', str(hotspot.screen_empty('pkg', '4000-24Jam')[1]))
         self.assertNotIn('All users', str(hotspot.screen_empty('act', '')[1]))
         self.assertEqual(hotspot.screen_deleted('abc')[1]['inline_keyboard'][0][0]['callback_data'], 'usr:p:1')
+
+
+class FakeRes:
+    def __init__(self, api, path):
+        self.api = api; self.path = path
+    def call(self, command, arguments=None, queries=None):
+        return self.api.handle(self.path, command, arguments, queries)
+
+class FakePool:
+    def __init__(self, api):
+        self.api = api
+    def get_api(self):
+        return self.api
+
+def _norm_disabled(v):
+    return {'yes': 'true', 'no': 'false'}.get(str(v).lower(), v)
+
+class FakeApi:
+    def __init__(self, users=None, profiles=None, active=None):
+        self.users = list(users or []); self.profiles = list(profiles or []); self.active = list(active or [])
+        self.calls = []; self.fail = None
+        self.add_hook = None; self.set_hook = None; self.remove_hook = None
+        self._counts = {'add': 0, 'set': 0, 'remove': 0}; self._next_id = 0xA000
+    def get_resource(self, path):
+        return FakeRes(self, path)
+    def _rows_for(self, path):
+        if path.endswith('/user/profile'):
+            return self.profiles
+        if path.endswith('/user'):
+            return self.users
+        if path.endswith('/active'):
+            return self.active
+        return []
+    def handle(self, path, command, arguments, queries=None):
+        self.calls.append((path, command, arguments, queries))
+        if self.fail is not None:
+            self.fail(path, command, arguments, queries)
+        if command in ('add', 'set', 'remove'):
+            self._counts[command] += 1
+            hook = getattr(self, f'{command}_hook')
+            if hook is not None:
+                hook(self._counts[command])
+        rows = self._rows_for(path)
+        if command == 'print':
+            if queries:
+                matched = [dict(r) for r in rows if all(r.get(k) == v for k, v in queries.items())]
+                if not matched:
+                    raise RouterOsApiParsingError('Malformed sentence', [b'!empty'])
+                return matched
+            return [dict(r) for r in rows]
+        if command == 'add':
+            row = dict(arguments or {})
+            if 'disabled' in row:
+                row['disabled'] = _norm_disabled(row['disabled'])
+            elif path.endswith('/user'):
+                row['disabled'] = 'false'
+            if path.endswith('/user'):
+                row.setdefault('dynamic', 'false')
+            row['id'] = f"*{self._next_id:X}"; self._next_id += 1
+            rows.append(row)
+            return [{'ret': row['id']}]
+        if command == 'set':
+            target = (arguments or {}).get('.id', (arguments or {}).get('id'))
+            for row in rows:
+                if row.get('id') == target:
+                    for k, v in (arguments or {}).items():
+                        if k in ('.id', 'id'):
+                            continue
+                        row[k] = _norm_disabled(v) if k == 'disabled' else v
+                    return []
+            raise RouterOsApiCommunicationError('Error "no such item" executing command set', b'no such item')
+        if command == 'remove':
+            target = (arguments or {}).get('.id', (arguments or {}).get('id'))
+            for i, row in enumerate(rows):
+                if row.get('id') == target:
+                    del rows[i]
+                    return []
+            raise RouterOsApiCommunicationError('Error "no such item" executing command remove', b'no such item')
+        return []
+
+class TestRouterHelpers(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[ROW], profiles=[{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+
+    def test_configure_and_admin(self):
+        self.assertEqual(hotspot.BOT_ID, 123)
+        self.assertTrue(hotspot.is_admin_user(7)); self.assertFalse(hotspot.is_admin_user(8))
+        hotspot.configure(FakePool(self.api), '123:TEST', set())
+        self.assertFalse(hotspot.is_admin_user(7))                      # fail-closed when ADMIN_IDS empty
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+
+    def test_empty_is_not_error_and_errors_raise(self):
+        self.assertEqual(hotspot.hs_user_fresh('nope')[0], [])         # !empty -> []
+        self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
+        with self.assertRaises(hotspot.RouterError) as cm: hotspot.hs_active_fresh()
+        self.assertEqual(cm.exception.kind, 'transport')
+        self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiParsingError('bad', [b'boom']))
+        with self.assertRaises(hotspot.RouterError) as cm2: hotspot.hs_active_fresh()
+        self.assertEqual(cm2.exception.kind, 'other')
+
+    def test_cache_ttl_and_refresh(self):
+        clock = [1000.0]
+        with patch.object(hotspot, '_now_mono', lambda: clock[0]), patch.object(hotspot, '_now_wall', lambda: 500.0):
+            rows, ts = hotspot.hs_users_cached(); self.assertEqual(ts, 500.0)
+            n = len(self.api.calls)
+            hotspot.hs_users_cached(); self.assertEqual(len(self.api.calls), n)      # served from cache
+            clock[0] += 31
+            hotspot.hs_users_cached(); self.assertGreater(len(self.api.calls), n)   # expired
+            n2 = len(self.api.calls)
+            hotspot.hs_users_cached(); hotspot.load_ctx('users', {}, refresh=True)
+            self.assertEqual(len(self.api.calls), n2 + 1)                            # rf bypasses cache
+            last = self.api.calls[-1]
+            self.assertEqual(last[2], {'.proplist': 'name,profile,comment,disabled'})
+            n3 = len(self.api.calls); hotspot.invalidate_caches(); hotspot.hs_users_cached()
+            self.assertEqual(len(self.api.calls), n3 + 1)
+
+    def test_load_ctx_detail_and_offline(self):
+        ctx = hotspot.load_ctx('detail', {'code': 'ab3k9m'})
+        self.assertEqual(ctx['rows'][0]['name'], 'ab3k9m'); self.assertEqual(ctx['active'], [])
+        self.assertIn('profiles', ctx)
+        hotspot.configure(None, '123:TEST', {7})
+        with self.assertRaises(hotspot.RouterError): hotspot.load_ctx('home', {})
 
 
 if __name__ == '__main__':

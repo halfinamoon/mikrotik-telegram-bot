@@ -3,7 +3,11 @@ import hashlib
 import hmac
 import html
 import re
+import time
 from datetime import datetime, timedelta, timezone
+from routeros_api.exceptions import (FatalRouterOsApiError, RouterOsApiCommunicationError,
+                                     RouterOsApiConnectionClosedError, RouterOsApiConnectionError,
+                                     RouterOsApiFatalCommunicationError, RouterOsApiParsingError)
 
 ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 PAGE_SIZE = 10
@@ -571,3 +575,156 @@ def screen_duplicate(code, n):
 
 def screen_error(msg):
     return _finalize(esc(msg), kb([[btn("🏠 Menu", "home")]]))
+
+
+POOL = None
+BOT_TOKEN = ''
+ADMIN_IDS = set()
+BOT_ID = 0
+_cache = {}
+
+_TRANSPORT_ERRORS = (RouterOsApiConnectionError, RouterOsApiConnectionClosedError,
+                     FatalRouterOsApiError, RouterOsApiFatalCommunicationError, OSError, TimeoutError)
+
+
+class RouterError(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def _now_mono():
+    return time.monotonic()
+
+
+def _now_wall():
+    return time.time()
+
+
+def invalidate_caches():
+    _cache.pop('users', None)
+    _cache.pop('profiles', None)
+
+
+def configure(pool, bot_token, admin_ids):
+    global POOL, BOT_TOKEN, ADMIN_IDS, BOT_ID
+    POOL = pool
+    BOT_TOKEN = bot_token or ''
+    ADMIN_IDS = set(admin_ids or ())
+    prefix = str(bot_token or '').split(':', 1)[0]
+    BOT_ID = int(prefix) if prefix.isdigit() else 0
+    invalidate_caches()
+
+
+def is_admin_user(user_id) -> bool:
+    return bool(ADMIN_IDS) and user_id in ADMIN_IDS
+
+
+def _is_empty_parsing(e) -> bool:
+    # !empty may hide in str(e) or in (bytes) args, e.g. [b'!empty'].
+    if '!empty' in str(e):
+        return True
+    stack = list(getattr(e, 'args', ()) or ())
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (bytes, bytearray)):
+            if b'!empty' in item:
+                return True
+        elif isinstance(item, str):
+            if '!empty' in item:
+                return True
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+    return False
+
+
+def _err_message(e) -> str:
+    # Never store raw str(e) (may embed secrets); keep only the no-such-item marker callers need.
+    return 'no such item' if 'no such item' in str(e).lower() else type(e).__name__
+
+
+def _router_call(path, command, arguments=None, queries=None):
+    if POOL is None:
+        raise RouterError('other', 'offline')
+    try:
+        return POOL.get_api().get_resource(path).call(command, arguments, queries=queries)
+    except RouterError:
+        raise
+    except RouterOsApiParsingError as e:
+        if command == 'print' and _is_empty_parsing(e):
+            return []
+        raise RouterError('other', _err_message(e)) from None
+    except RouterOsApiCommunicationError as e:
+        raise RouterError('trap', _err_message(e)) from None
+    except _TRANSPORT_ERRORS as e:
+        raise RouterError('transport', _err_message(e)) from None
+    except Exception as e:
+        raise RouterError('other', _err_message(e)) from None
+
+
+def _fresh(key, fetch):
+    rows = fetch() or []
+    wall_ts = _now_wall()
+    if key is not None:
+        _cache[key] = (_now_mono(), wall_ts, rows)
+    return rows, wall_ts
+
+
+def _cached(key, ttl, fetch):
+    entry = _cache.get(key)
+    if entry is not None and _now_mono() - entry[0] < ttl:
+        return entry[2], entry[1]
+    return _fresh(key, fetch)
+
+
+def hs_users_fresh():
+    return _fresh('users', lambda: _router_call('/ip/hotspot/user', 'print', {'.proplist': 'name,profile,comment,disabled'}))
+
+
+def hs_users_cached():
+    return _cached('users', 30, lambda: _router_call('/ip/hotspot/user', 'print', {'.proplist': 'name,profile,comment,disabled'}))
+
+
+def hs_profiles_fresh():
+    return _fresh('profiles', lambda: _router_call('/ip/hotspot/user/profile', 'print'))
+
+
+def hs_profiles_cached():
+    return _cached('profiles', 300, lambda: _router_call('/ip/hotspot/user/profile', 'print'))
+
+
+def hs_active_fresh():
+    return _fresh(None, lambda: _router_call('/ip/hotspot/active', 'print'))
+
+
+def hs_user_fresh(code):
+    return _fresh(None, lambda: _router_call('/ip/hotspot/user', 'print', None, queries={'name': code}))
+
+
+def load_ctx(screen, parsed, refresh=False):
+    parsed = parsed or {}
+    ctx = {'users': None, 'profiles': None, 'active': None, 'rows': None,
+           'users_ts': None, 'profiles_ts': None, 'active_ts': None, 'now_ts': _now_wall()}
+    users_fn = hs_users_fresh if refresh else hs_users_cached
+    profiles_fn = hs_profiles_fresh if refresh else hs_profiles_cached
+    if screen == 'home':
+        ctx['users'], ctx['users_ts'] = users_fn()
+        ctx['profiles'], ctx['profiles_ts'] = profiles_fn()
+        ctx['active'], ctx['active_ts'] = hs_active_fresh()
+    elif screen == 'online':
+        ctx['active'], ctx['active_ts'] = hs_active_fresh()
+    elif screen == 'users':
+        ctx['users'], ctx['users_ts'] = users_fn()
+    elif screen in ('packages', 'make'):
+        ctx['profiles'], ctx['profiles_ts'] = profiles_fn()
+        ctx['users'], ctx['users_ts'] = users_fn()
+    elif screen == 'detail':
+        code = parsed.get('code', '')
+        ctx['rows'], _ = hs_user_fresh(code)
+        active, ctx['active_ts'] = hs_active_fresh()
+        ctx['active'] = [row for row in active if row.get('user') == code]
+        ctx['profiles'], ctx['profiles_ts'] = profiles_fn()
+    elif screen == 'created':
+        pass
+    return ctx

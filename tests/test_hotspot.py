@@ -395,5 +395,58 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(seen[2][2], 5)
 
 
+class TestCreate(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[], profiles=[{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+
+    def test_same_cq_twice_is_idempotent(self):
+        cq = {'id': 'cq1', 'data': 'new:go:4000-24Jam:5', 'from': {'id': 7},
+              'message': {'message_id': 9, 'chat': {'id': 7, 'type': 'private'}}}
+        p = hotspot.parse_callback(cq['data'])
+        t1, _ = hotspot.run_create(cq, p)
+        n1 = len(self.api.users); self.assertEqual(n1, 5)
+        t2, _ = hotspot.run_create(cq, p)                       # replay window hit OR presence check
+        self.assertEqual(len(self.api.users), 5)                # no duplicate users
+        self.assertEqual(t1, t2)
+
+    def test_presence_skip_after_window(self):
+        cq = {'id': 'cq2', 'data': 'new:go:4000-24Jam:2', 'from': {'id': 7},
+              'message': {'message_id': 10, 'chat': {'id': 7, 'type': 'private'}}}
+        p = hotspot.parse_callback(cq['data'])
+        hotspot.run_create(cq, p); codes = sorted(u['name'] for u in self.api.users)
+        with patch.object(hotspot, '_now_mono', lambda: 10**9):   # past replay window
+            hotspot.run_create(cq, p)                             # same cq id => same codes => skipped
+        self.assertEqual(sorted(u['name'] for u in self.api.users), codes)
+
+    def test_m_variant_never_replayed(self):
+        cq = {'id': 'cq3', 'data': 'new:go:4000-24Jam:1:m', 'from': {'id': 7},
+              'message': {'message_id': 11, 'chat': {'id': 7, 'type': 'private'}}}
+        p = hotspot.parse_callback(cq['data'])
+        hotspot.run_create(cq, p)
+        hotspot.run_create({**cq, 'id': 'cq3b'}, p)              # a second tap always has a fresh cq id
+        self.assertEqual(len(self.api.users), 2)                # fresh batch per tap, never replayed
+
+    def test_trap_continue_transport_and_unknown(self):
+        # trap on the 2nd add -> classified (failed), remaining slots continue
+        self.api.add_hook = lambda n: (_ for _ in ()).throw(RouterOsApiCommunicationError('trap', b'failure')) if n == 2 else None
+        status, codes, failed, unknown = hotspot.hs_create_vouchers('cq4', '4000-24Jam', 5, 'vc-tg-27.12.26')
+        self.assertEqual(status, 'ok')
+        self.assertEqual((len(codes), failed, len(unknown)), (4, 1, 0))
+        # transport on add AND the classifying query fails -> slot unknown; remaining slots count as failed (not attempted)
+        self.api.add_hook = None
+        def fail_all(path, command, arguments, queries=None):
+            if command == 'add' or queries: raise RouterOsApiConnectionError('reset')
+        self.api.fail = fail_all
+        status, codes, failed, unknown = hotspot.hs_create_vouchers('cq5', '4000-24Jam', 3, 'vc-tg-27.12.26')
+        self.assertEqual((codes, failed, len(unknown)), ([], 2, 1))
+
+    def test_package_gone_semantic_error(self):
+        self.api.profiles = []
+        cq = {'id': 'cq6', 'from': {'id': 7}, 'message': {'message_id': 12, 'chat': {'id': 7, 'type': 'private'}}}
+        t, k = hotspot.run_create(cq, hotspot.parse_callback('new:go:4000-24Jam:1'))
+        self.assertIn('Package changed or not available', t)
+
+
 if __name__ == '__main__':
     unittest.main()

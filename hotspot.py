@@ -706,6 +706,129 @@ def hs_user_fresh(code):
     return _fresh(None, lambda: _router_call('/ip/hotspot/user', 'print', None, queries={'name': code}))
 
 
+_REPLAY_TTL = 8.0
+_last_create = {}
+
+
+def _prune_replay(now_mono):
+    for key in [k for k, v in _last_create.items() if now_mono - v[0] >= _REPLAY_TTL]:
+        del _last_create[key]
+
+
+def _expected_row(row, code, pkg):
+    return (row.get('profile') == pkg and row.get('password') == code
+            and str(row.get('comment') or '').startswith(COMMENT_TAG))
+
+
+def hs_create_vouchers(cq_id, pkg, n, date_tag):
+    """Create n deterministic vouchers; never raises (§7.3)."""
+    created, unknown_codes = [], []
+    failed_n = 0
+    try:
+        if POOL is None:
+            raise RouterError('other', 'offline')
+        resource = POOL.get_api().get_resource('/ip/hotspot/user')
+        rows = resource.call('print', {'.proplist': 'name'})
+    except RouterOsApiParsingError as e:
+        if not _is_empty_parsing(e):
+            return ('ok', [], n, [])
+        rows = []
+    except Exception:
+        return ('ok', [], n, [])
+    names = {r['name'] for r in (rows or []) if isinstance(r, dict) and r.get('name')}
+    batch_created = set()
+
+    def classify(code):
+        # -> 'created' | 'failed' | 'unknown'; never raises.
+        try:
+            found, _ = hs_user_fresh(code)
+        except Exception:
+            return 'unknown'
+        found = found or []
+        if not found:
+            return 'failed'
+        if len(found) == 1 and _expected_row(found[0], code, pkg):
+            return 'created'
+        return 'unknown'
+
+    def settle(code, outcome):
+        nonlocal failed_n
+        if outcome == 'created':
+            created.append(code); batch_created.add(code)
+        elif outcome == 'failed':
+            failed_n += 1
+        else:
+            unknown_codes.append(code)
+
+    slot = 0
+    while slot < n:
+        done = abort = False
+        for attempt in range(5):
+            code = code_for(cq_id, pkg, slot, attempt, BOT_TOKEN)
+            if code in batch_created:
+                continue
+            if code in names:
+                try:
+                    found, _ = hs_user_fresh(code)
+                except RouterError as e:
+                    settle(code, classify(code)); done = True; abort = e.kind != 'trap'; break
+                except Exception:
+                    settle(code, classify(code)); done = True; abort = True; break
+                found = found or []
+                if len(found) == 1 and _expected_row(found[0], code, pkg):
+                    created.append(code); batch_created.add(code); done = True; break
+                continue
+            try:
+                resource.call('add', {'name': code, 'password': code, 'profile': pkg,
+                                      'comment': date_tag, 'disabled': 'no'})
+            except RouterOsApiCommunicationError:
+                settle(code, classify(code)); done = True; break
+            except RouterError as e:
+                settle(code, classify(code)); done = True; abort = e.kind != 'trap'; break
+            except Exception:
+                settle(code, classify(code)); done = True; abort = True; break
+            names.add(code); batch_created.add(code); created.append(code); done = True; break
+        if abort:
+            failed_n += n - slot - 1
+            break
+        if not done:
+            failed_n += 1
+        slot += 1
+    return ('ok', created, failed_n, unknown_codes)
+
+
+def run_create(cq, parsed):
+    parsed = parsed or {}
+    pkg, count = parsed.get('pkg'), parsed.get('count') or 0
+    is_m = parsed.get('variant') == 'm'
+    now_mono = _now_mono()
+    _prune_replay(now_mono)
+    message = cq.get('message') or {}
+    chat_id = (message.get('chat') or {}).get('id')
+    data = cq.get('data') or f"new:go:{pkg}:{count}" + (":m" if is_m else "")
+    key = (chat_id, message.get('message_id'), data)
+    if not is_m:
+        hit = _last_create.get(key)
+        if hit is not None and now_mono - hit[0] < _REPLAY_TTL:
+            return hit[1], hit[2]
+    profs, _ = hs_profiles_fresh()
+    prof = _prof_of({'profiles': profs}, pkg)
+    if not pkg or not PACKAGE_RE.fullmatch(pkg) or prof is None or not eligible(profile_validity(prof.get('on-login'))):
+        return screen_error('❌ Package changed or not available')
+    now_ts = _now_wall()
+    try:
+        _status, codes, failed, unknown = hs_create_vouchers(cq.get('id'), pkg, count, COMMENT_TAG + fmt_tag(now_ts))
+    finally:
+        invalidate_caches()
+    text, kb_ = screen_created({'profiles': profs, 'now_ts': now_ts}, pkg, codes, failed, unknown)
+    if not is_m:
+        _last_create[key] = (_now_mono(), text, kb_)
+    outcome = 'ok' if failed == 0 and not unknown else ('partial' if codes else 'error')
+    logger.warning("hs admin=%s action=create target=%s outcome=%s requested=%d created=%d failed=%d unknown=%d",
+                   (cq.get('from') or {}).get('id'), pkg, outcome, count, len(codes), failed, len(unknown))
+    return text, kb_
+
+
 def load_ctx(screen, parsed, refresh=False):
     parsed = parsed or {}
     ctx = {'users': None, 'profiles': None, 'active': None, 'rows': None,

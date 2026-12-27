@@ -139,7 +139,7 @@ def _parse_origin(parts):
         return "h"
     if len(parts) == 2 and parts[0] in ("a", "u") and _page_num(parts[1]) is not None:
         return ":".join(parts)
-    if len(parts) == 3 and parts[0] == "k" and PACKAGE_RE.fullmatch(parts[1]) and _page_num(parts[2]) is not None:
+    if len(parts) == 3 and parts[0] == "k" and parts[1].isascii() and PACKAGE_RE.fullmatch(parts[1]) and _page_num(parts[2]) is not None:
         return ":".join(parts)
     if len(parts) == 3 and parts[0] == "s":
         prefix = parts[1].lower()
@@ -160,17 +160,17 @@ def _parse_plain(data):
         page = _page_num(parts[4])
         if page is None:
             return None
-        if parts[1] == "pkg" and PACKAGE_RE.fullmatch(parts[2]):
+        if parts[1] == "pkg" and parts[2].isascii() and PACKAGE_RE.fullmatch(parts[2]):
             return {"cmd": "usr_pkg", "pkg": parts[2], "page": page}
         if parts[1] == "pre":
             prefix = parts[2].lower()
             if PREFIX_RE.fullmatch(prefix):
                 return {"cmd": "usr_pre", "prefix": prefix, "page": page}
         return None
-    if head == "new" and len(parts) == 3 and parts[1] == "pk" and PACKAGE_RE.fullmatch(parts[2]):
+    if head == "new" and len(parts) == 3 and parts[1] == "pk" and parts[2].isascii() and PACKAGE_RE.fullmatch(parts[2]):
         return {"cmd": "new_pk", "pkg": parts[2]}
     if head == "new" and len(parts) in (4, 5) and parts[1] == "go":
-        if not PACKAGE_RE.fullmatch(parts[2]) or parts[3] not in COUNTS:
+        if not parts[2].isascii() or not PACKAGE_RE.fullmatch(parts[2]) or parts[3] not in COUNTS:
             return None
         if len(parts) == 5 and parts[4] != "m":
             return None
@@ -394,7 +394,7 @@ def screen_packages(ctx):
     entries.sort(key=lambda e: (-e[0], e[1]))
     rows = []
     for count, name, prof in entries:
-        if not PACKAGE_RE.fullmatch(name):
+        if not name.isascii() or not PACKAGE_RE.fullmatch(name):
             invalid_lines.append(esc(name))
             continue
         label = f"{name} · {count}"
@@ -623,7 +623,7 @@ def configure(pool, bot_token, admin_ids):
 
 
 def is_admin_user(user_id) -> bool:
-    return bool(ADMIN_IDS) and user_id in ADMIN_IDS
+    return isinstance(user_id, int) and bool(ADMIN_IDS) and user_id in ADMIN_IDS
 
 
 def _is_empty_parsing(e) -> bool:
@@ -814,7 +814,7 @@ def run_create(cq, parsed):
             return hit[1], hit[2]
     profs, _ = hs_profiles_fresh()
     prof = _prof_of({'profiles': profs}, pkg)
-    if not pkg or not PACKAGE_RE.fullmatch(pkg) or prof is None or not eligible(profile_validity(prof.get('on-login'))):
+    if not pkg or not PACKAGE_RE.fullmatch(pkg) or not pkg.isascii() or prof is None or not eligible(profile_validity(prof.get('on-login'))):
         return screen_error('❌ Package changed or not available')
     now_ts = _now_wall()
     try:

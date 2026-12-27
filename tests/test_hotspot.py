@@ -67,6 +67,11 @@ class TestParse(unittest.TestCase):
             self.assertIsNone(hotspot.parse_callback(bad), bad)
         self.assertIsNotNone(hotspot.parse_callback('usr:p:99999'))  # valid 5-digit page, clamped later
 
+    def test_non_ascii_packages_rejected(self):
+        for bad in ['usr:pkg:café:p:1', 'new:pk:café', 'new:go:café:1', 'new:go:café:1:m',
+                    'u:ab3k9m:k:café:1', 'kick:ab3k9m:k:café:1', 'rf:usr:pkg:café:p:1']:
+            self.assertIsNone(hotspot.parse_callback(bad), bad)
+
     def test_origin(self):
         oc = hotspot.origin_to_callback
         self.assertEqual(oc('h'), 'home'); self.assertEqual(oc('a:2'), 'act:p:2')
@@ -154,6 +159,15 @@ class TestListScreens(unittest.TestCase):
         dis = [b for b in flat if b['text'].startswith('empty-pkg')]
         self.assertEqual(dis[0], {'text': 'empty-pkg · 0', 'disabled': {}})
         self.assertIn('usr:pkg:4000-24Jam:p:1', [b.get('callback_data') for b in flat])
+
+    def test_packages_unicode_profile_is_text_line(self):
+        ctx = make_ctx()
+        ctx['profiles'].append({'name': 'café', 'on-login': ':put (",,0,,,noexp,")', 'shared-users': '1'})
+        ctx['users'].append({'name': 'zz1', 'profile': 'café', 'comment': '', 'disabled': 'false'})
+        t, k = hotspot.screen_packages(ctx)  # must not raise
+        self.assertIn('café', t)
+        datas = [b.get('callback_data', '') for r in k['inline_keyboard'] for b in r]
+        self.assertFalse(any('café' in d for d in datas))
 
 
 def detail_ctx(row, sessions=(), profs=None):
@@ -336,6 +350,11 @@ class TestRouterHelpers(unittest.TestCase):
         self.assertFalse(hotspot.is_admin_user(7))                      # fail-closed when ADMIN_IDS empty
         hotspot.configure(FakePool(self.api), '123:TEST', {7})
 
+    def test_unhashable_admin_id_fails_closed(self):
+        self.assertFalse(hotspot.is_admin_user([]))
+        self.assertFalse(hotspot.is_admin_user({}))
+        self.assertFalse(hotspot.is_admin_user(None))
+
     def test_empty_is_not_error_and_errors_raise(self):
         self.assertEqual(hotspot.hs_user_fresh('nope')[0], [])         # !empty -> []
         self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
@@ -440,6 +459,14 @@ class TestCreate(unittest.TestCase):
         self.api.fail = fail_all
         status, codes, failed, unknown = hotspot.hs_create_vouchers('cq5', '4000-24Jam', 3, 'vc-tg-27.12.26')
         self.assertEqual((codes, failed, len(unknown)), ([], 2, 1))
+
+    def test_unicode_pkg_creates_nothing(self):
+        self.api.profiles = [{'name': 'café', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}]
+        self.api.users = []
+        cq = {'id': 'cqU', 'from': {'id': 7}, 'message': {'message_id': 99, 'chat': {'id': 7, 'type': 'private'}}}
+        t, k = hotspot.run_create(cq, {'cmd': 'new_go', 'pkg': 'café', 'count': 1, 'variant': None})
+        self.assertIn('Package changed or not available', t)
+        self.assertEqual(self.api.users, [])
 
     def test_package_gone_semantic_error(self):
         self.api.profiles = []
@@ -550,6 +577,11 @@ class TestCallbackRouter(unittest.TestCase):
         self.assertEqual(self.marks, [('answer', 'Private chat only')])
         self.marks.clear(); hotspot.handle_callback({**self.cq, 'data': 'bogus'})
         self.assertEqual(self.marks, [('answer', 'Unknown action')])
+
+    def test_unhashable_from_id_answers_admin_only(self):
+        hotspot.handle_callback({**self.cq, 'from': {'id': []}})
+        self.assertEqual(self.marks, [('answer', 'Admin only')])
+        self.assertEqual(self.api.calls, [])
 
     def test_router_error_is_edit_not_second_answer(self):
         self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))

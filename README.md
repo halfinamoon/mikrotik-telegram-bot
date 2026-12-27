@@ -27,7 +27,7 @@ Telegram  ──webhook POST──▶  Render (Flask app, gunicorn)
 | `ROUTER_USER` | RouterOS API user (group with `read,write,api,sensitive`) |
 | `ROUTER_PASS` | RouterOS API password |
 | `ADMIN_IDS` | Comma-separated numeric Telegram user IDs of the admins. Fail-closed: empty means nobody is admin (admin commands and the Hotspot app are denied) — **never leave empty in production** |
-| `TELEGRAM_WEBHOOK_SECRET` | Telegram webhook secret (32–64 chars `[A-Za-z0-9_-]`). Must match the `secret_token` passed to `setWebhook`; a missing/wrong `X-Telegram-Bot-Api-Secret-Token` header makes the webhook return 403. `/health` stays open |
+| `TELEGRAM_WEBHOOK_SECRET` | Telegram webhook secret (32–64 chars `[A-Za-z0-9_-]`). Must match the `secret_token` passed to `setWebhook`; a missing/unset env var makes every webhook POST return 403, as does a missing/wrong `X-Telegram-Bot-Api-Secret-Token` header. `/health` stays open |
 | `PYTHON_VERSION` | `3.12.11` |
 
 ## Run locally
@@ -36,7 +36,7 @@ Telegram  ──webhook POST──▶  Render (Flask app, gunicorn)
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 export BOT_TOKEN=... ROUTER_HOST=... ROUTER_PORT=... ROUTER_USER=... ROUTER_PASS=... ADMIN_IDS=... TELEGRAM_WEBHOOK_SECRET=...
-gunicorn app:app --bind 0.0.0.0:8000
+gunicorn app:app --bind 0.0.0.0:8000 --timeout 120
 ```
 
 ## Render settings

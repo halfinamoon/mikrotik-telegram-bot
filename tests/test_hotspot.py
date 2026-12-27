@@ -501,3 +501,64 @@ class TestTransport(unittest.TestCase):
             hotspot._edit_or_send(5, 6, 'same', None)
         with patch.object(hotspot, 'answer_callback', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('x'))):
             hotspot._answer_best_effort('q', 't')                                        # never raises
+
+class TestCallbackRouter(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[dict(ROW)], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+        self.marks = []
+        self.cq = {'id': 'q1', 'data': 'home', 'from': {'id': 7}, 'message': {'message_id': 5, 'chat': {'id': 7, 'type': 'private'}}}
+        for name, fn in (('answer_callback', lambda qid, text=None: self.marks.append(('answer', text)) or {'ok': True}),
+                         ('edit_message', lambda c, m, t, k=None: self.marks.append(('edit', t)) or {'ok': True}),
+                         ('send_screen', lambda c, t, rm=None: self.marks.append(('send', t)) or {'ok': True})):
+            p = patch.object(hotspot, name, fn); p.start(); self.addCleanup(p.stop)
+
+    def test_answer_once_before_any_router_call(self):
+        order = []; orig = self.api.handle
+        self.api.handle = lambda *a, **k: (order.append('router'), orig(*a, **k))[1]
+        self.cq['data'] = 'usr:p:1'
+        with patch.object(hotspot, 'answer_callback', lambda qid, text=None: (order.append('answer'), {'ok': True})[1]), \
+             patch.object(hotspot, 'edit_message', lambda c, m, t, k=None: (order.append('edit'), {'ok': True})[1]):
+            hotspot.handle_callback(self.cq)
+        self.assertEqual(order[0], 'answer'); self.assertEqual(order.count('answer'), 1)
+        self.assertLess(order.index('answer'), order.index('router')); self.assertIn('edit', order)
+
+    def test_gates_and_toasts(self):
+        hotspot.handle_callback({**self.cq, 'from': {'id': 8}}); self.assertEqual(self.marks, [('answer', 'Admin only')])
+        self.marks.clear(); hotspot.handle_callback({**self.cq, 'message': {'message_id': 5, 'chat': {'id': -100, 'type': 'group'}}})
+        self.assertEqual(self.marks, [('answer', 'Private chat only')])
+        self.marks.clear(); hotspot.handle_callback({**self.cq, 'from': {'id': []}})
+        self.assertEqual(self.marks, [('answer', 'Admin only')]); self.assertEqual(self.api.calls, [])
+        self.marks.clear(); hotspot.handle_callback({**self.cq, 'message': None}); self.assertEqual(self.marks, [('answer', 'Private chat only')])
+        for bad in ('bogus', 'pkg', 'newmenu', 'new:go:4000-24Jam:1', 'usr:pkg:4000-24Jam:p:1', 'u:ab3k9m:k:4000-24Jam:1', 'rf:pkg', 'x' * 65):
+            self.marks.clear(); hotspot.handle_callback({**self.cq, 'data': bad})
+            self.assertEqual(self.marks, [('answer', 'Menu changed — send /start')], bad)
+        self.assertEqual(self.api.calls, [])
+
+    def test_router_error_retry_is_readonly(self):
+        self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
+        for data, retry in (('usr:p:2', 'rf:usr:p:2'), ('act:p:1', 'rf:act:p:1'), ('u:ab3k9m:u:2', 'rf:u:ab3k9m:u:2'), ('del:ab3k9m:s:ab:2', 'del:ab3k9m:s:ab:2')):
+            self.marks.clear(); self.cq['data'] = data
+            with patch.object(hotspot, 'edit_message', lambda c, m, t, k=None: self.marks.append(('edit', t, k)) or {'ok': True}):
+                hotspot.handle_callback(self.cq)
+            self.assertEqual([m for m in self.marks if m[0] == 'answer'], [('answer', 'Loading…')], data)
+            edits = [m for m in self.marks if m[0] == 'edit']
+            self.assertEqual(edits[-1][1], '❌ Router not reachable', data)
+            self.assertEqual(flat(edits[-1][2]), [{'text': '🔄 Try again', 'callback_data': retry}, {'text': '🏠 Home', 'callback_data': 'home'}], data)
+
+    def test_find_detail_old_buttons_edit_fallback(self):
+        self.cq['data'] = 'find'; hotspot.handle_callback(self.cq)
+        self.assertEqual(self.marks[0], ('answer', 'Loading…')); self.assertEqual(self.marks[1], ('send', hotspot.FIND_PROMPT))
+        self.marks.clear(); self.cq['data'] = 'u:nope:h'; hotspot.handle_callback(self.cq); self.assertEqual(self.marks[-1][1], 'User nope not found')
+        self.api.users.append({**ROW, 'id': '*353C'}); self.marks.clear(); self.cq['data'] = 'u:ab3k9m:u:2'; hotspot.handle_callback(self.cq)
+        self.assertIn('2 records share this name', self.marks[-1][1]); self.api.users.pop()
+        for data, expect in (('home', '🤖 Hotspot Users'), ('rf:home', '🤖 Hotspot Users'), ('usr:p:1', '👥 All users — 1 users'),
+                             ('usr:pre:ab:p:1', '🔎 "ab" — 1 users'), ('act:p:1', '🟢 No one is online right now.'),
+                             ('u:ab3k9m:u:2', '📈 Total Uptime: 5h40m')):
+            self.marks.clear(); self.cq['data'] = data; hotspot.handle_callback(self.cq)
+            self.assertEqual(self.marks[0], ('answer', 'Loading…'), data)
+            self.assertEqual(self.marks[-1][0], 'edit'); self.assertIn(expect, self.marks[-1][1], data)
+        self.marks.clear(); self.cq['data'] = 'home'
+        with patch.object(hotspot, 'edit_message', lambda *a, **k: {'ok': False, 'description': 'Bad Request: message to edit not found'}):
+            hotspot.handle_callback(self.cq)
+        self.assertEqual(self.marks[-1], ('send', '🤖 Hotspot Users'))

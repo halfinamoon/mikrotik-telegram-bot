@@ -760,3 +760,78 @@ def _answer_best_effort(cq_id, text):
         answer_callback(cq_id, text)
     except Exception as e:
         logger.warning('hs answer failed %s', type(e).__name__)
+
+
+def _retry_data(p):
+    cmd = (p or {}).get('cmd')
+    if cmd == 'act':
+        return f"rf:act:p:{p['page']}"
+    if cmd == 'usr':
+        return f"rf:usr:p:{p['page']}"
+    if cmd == 'usr_pre':
+        return f"rf:usr:pre:{p['prefix']}:p:{p['page']}"
+    if cmd == 'del':
+        return f"del:{p['code']}:{p['origin']}"
+    if cmd in ('detail', 'kick', 'dis', 'en', 'delyes'):
+        return f"rf:u:{p['code']}:{p['origin']}"
+    return None
+
+
+def handle_callback(cq):
+    cq = cq if isinstance(cq, dict) else {}
+    cq_id = cq.get('id')
+    p = parse_callback(cq.get('data'))
+    if p is None:
+        _answer_best_effort(cq_id, TOAST_MENU)
+        return
+    frm = cq.get('from')
+    from_id = frm.get('id') if isinstance(frm, dict) else None
+    if not is_admin_user(from_id):
+        _answer_best_effort(cq_id, TOAST_ADMIN)
+        return
+    msg = cq.get('message')
+    msg = msg if isinstance(msg, dict) else {}
+    chat = msg.get('chat')
+    chat = chat if isinstance(chat, dict) else {}
+    if chat.get('type') != 'private' or chat.get('id') != from_id:
+        _answer_best_effort(cq_id, TOAST_PRIVATE)
+        return
+    chat_id = chat.get('id')
+    message_id = msg.get('message_id')
+    _answer_best_effort(cq_id, 'Loading…')
+    try:
+        refresh = bool(p.get('refresh'))
+        if refresh:
+            invalidate_caches()
+        cmd = p.get('cmd')
+        if cmd == 'home':
+            text, kb_ = screen_home()
+        elif cmd == 'act':
+            text, kb_ = screen_online(load_ctx('online', p), p['page'])
+        elif cmd == 'usr':
+            text, kb_ = screen_users(load_ctx('users', p, refresh=refresh), p['page'])
+        elif cmd == 'usr_pre':
+            text, kb_ = screen_users(load_ctx('usr_pre', p, refresh=refresh), p['page'], p['prefix'])
+        elif cmd == 'detail':
+            ctx = load_ctx('detail', p, refresh=refresh)
+            rows = ctx.get('rows') or []
+            if not rows:
+                text, kb_ = screen_notfound(p['code'])
+            elif len(rows) > 1:
+                text, kb_ = screen_duplicate(p['code'], len(rows))
+            else:
+                text, kb_ = screen_detail(ctx, p['code'], p['origin'])
+        elif cmd in ('kick', 'dis', 'en', 'del', 'delyes'):
+            text, kb_ = run_action(cq, p)
+        elif cmd == 'find':
+            send_screen(chat_id, *screen_find_prompt())
+            return
+        else:
+            text, kb_ = screen_error('❌ Router not reachable')
+        _edit_or_send(chat_id, message_id, text, kb_)
+    except Exception as e:
+        logger.warning('hs callback error=%s', type(e).__name__)
+        try:
+            _edit_or_send(chat_id, message_id, *screen_error('❌ Router not reachable', retry_data=_retry_data(p)))
+        except Exception:
+            pass

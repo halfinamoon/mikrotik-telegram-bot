@@ -1,5 +1,6 @@
 import os, unittest, hotspot
 from unittest.mock import patch
+from routeros_api.exceptions import RouterOsApiCommunicationError, RouterOsApiConnectionError, RouterOsApiParsingError
 
 class TestPure(unittest.TestCase):
     def test_to_bool_and_esc(self):
@@ -269,3 +270,95 @@ class TestDetailScreens(unittest.TestCase):
         self.assertEqual(flat(ke), [{'text': '🔄 Try again', 'callback_data': 'rf:usr:p:2'}, {'text': '🏠 Home', 'callback_data': 'home'}])
         self.assertEqual(hotspot.screen_error('boom', retry_data='x' * 65, retry_label='🔄 Refresh')[1]['inline_keyboard'][0], [{'text': '🏠 Home', 'callback_data': 'home'}])
         self.assertEqual(hotspot.screen_error('a<b', retry_data='del:ab3k9m:h')[0], 'a&lt;b')
+
+class FakeRes:
+    def __init__(self, api, path): self.api = api; self.path = path
+    def call(self, command, arguments=None, queries=None): return self.api.handle(self.path, command, arguments, queries)
+
+class FakePool:
+    def __init__(self, api): self.api = api
+    def get_api(self): return self.api
+
+class FakeApi:
+    def __init__(self, users=None, active=None):
+        self.users = list(users or []); self.active = list(active or [])
+        self.calls = []; self.fail = None; self.set_hook = None; self.remove_hook = None; self._counts = {'set': 0, 'remove': 0}
+    def get_resource(self, path): return FakeRes(self, path)
+    def _rows_for(self, path):
+        if path.endswith('/user'): return self.users
+        if path.endswith('/active'): return self.active
+        return []
+    def handle(self, path, command, arguments, queries=None):
+        self.calls.append((path, command, arguments, queries))
+        if self.fail is not None: self.fail(path, command, arguments, queries)
+        if command in ('set', 'remove'):
+            self._counts[command] += 1
+            hook = getattr(self, f'{command}_hook')
+            if hook is not None: hook(self._counts[command])
+        rows = self._rows_for(path)
+        if command == 'print':
+            if queries:
+                matched = [dict(r) for r in rows if all(r.get(k) == v for k, v in queries.items())]
+                if not matched: raise RouterOsApiParsingError('Malformed sentence', [b'!empty'])
+                return matched
+            return [dict(r) for r in rows]
+        if command == 'set':
+            target = (arguments or {}).get('.id', (arguments or {}).get('id'))
+            for row in rows:
+                if row.get('id') == target:
+                    for k, v in (arguments or {}).items():
+                        if k in ('.id', 'id'): continue
+                        row[k] = {'yes': 'true', 'no': 'false'}.get(str(v).lower(), v) if k == 'disabled' else v
+                    return []
+            raise RouterOsApiCommunicationError('Error "no such item" executing command set', b'no such item')
+        if command == 'remove':
+            target = (arguments or {}).get('.id', (arguments or {}).get('id'))
+            for i, row in enumerate(rows):
+                if row.get('id') == target:
+                    del rows[i]; return []
+            raise RouterOsApiCommunicationError('Error "no such item" executing command remove', b'no such item')
+        return []
+
+class TestRouter(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[dict(ROW)], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+
+    def test_empty_vs_real_errors(self):
+        self.assertEqual(hotspot.hs_user_fresh('nope')[0], [])                       # !empty -> []
+        self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
+        with self.assertRaises(hotspot.RouterError) as cm: hotspot.hs_active_fresh()
+        self.assertEqual(cm.exception.kind, 'transport')
+        self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiParsingError('bad', [b'boom']))
+        with self.assertRaises(hotspot.RouterError) as cm2: hotspot.hs_active_fresh()
+        self.assertEqual(cm2.exception.kind, 'other')
+        hotspot.configure(None, '123:TEST', {7})
+        with self.assertRaises(hotspot.RouterError): hotspot.hs_users_cached()
+
+    def test_cache_ttl_refresh_proplist(self):
+        clock = [1000.0]
+        with patch.object(hotspot, '_now_mono', lambda: clock[0]), patch.object(hotspot, '_now_wall', lambda: 500.0):
+            rows, ts = hotspot.hs_users_cached(); self.assertEqual((len(rows), ts), (1, 500.0))
+            self.assertEqual(self.api.calls[-1][2], {'.proplist': 'name,disabled'})
+            n = len(self.api.calls)
+            hotspot.hs_users_cached(); self.assertEqual(len(self.api.calls), n)       # cached
+            clock[0] += 31
+            hotspot.hs_users_cached(); self.assertGreater(len(self.api.calls), n)    # expired
+            n2 = len(self.api.calls)
+            hotspot.hs_users_cached(); hotspot.load_ctx('users', {}, refresh=True)
+            self.assertEqual(len(self.api.calls), n2 + 1)                             # rf bypasses
+            n3 = len(self.api.calls); hotspot.invalidate_caches(); hotspot.hs_users_cached()
+            self.assertEqual(len(self.api.calls), n3 + 1)
+
+    def test_load_ctx_home_zero_calls_and_detail(self):
+        self.assertEqual(hotspot.load_ctx('home', {})['users'], None)
+        self.assertEqual(self.api.calls, [])                                          # Home: zero router calls
+        self.api.active = [{'id': '*A1', 'user': 'ab3k9m', 'address': '1.1.1.1', 'uptime': '5m'},
+                           {'id': '*A2', 'user': 'other', 'address': '2.2.2.2', 'uptime': '1m'}]
+        self.api.calls.clear()
+        ctx = hotspot.load_ctx('detail', {'code': 'ab3k9m'})
+        self.assertEqual(ctx['rows'][0]['name'], 'ab3k9m'); self.assertEqual([s['id'] for s in ctx['active']], ['*A1'])
+        self.assertEqual([c for c in self.api.calls if c[0].endswith('/user')], [('/ip/hotspot/user', 'print', None, {'name': 'ab3k9m'})])
+        ctx = hotspot.load_ctx('online', {})
+        self.assertEqual(len(ctx['active']), 2); self.assertIsNotNone(ctx['active_ts'])
+        self.assertEqual(len(hotspot.load_ctx('usr_pre', {'prefix': 'ab'})['users']), 1)

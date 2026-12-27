@@ -392,3 +392,110 @@ def configure(pool, bot_token, admin_ids):
 
 def is_admin_user(user_id) -> bool:
     return isinstance(user_id, int) and bool(ADMIN_IDS) and user_id in ADMIN_IDS
+
+
+_TRANSPORT_ERRORS = (RouterOsApiConnectionError, RouterOsApiConnectionClosedError,
+                     FatalRouterOsApiError, RouterOsApiFatalCommunicationError, OSError, TimeoutError)
+
+
+class RouterError(Exception):
+    def __init__(self, kind, message):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+def _now_mono():
+    return time.monotonic()
+
+
+def _now_wall():
+    return time.time()
+
+
+def _is_empty_parsing(e) -> bool:
+    # !empty may hide in str(e) or in (bytes) args, e.g. [b'!empty'].
+    if '!empty' in str(e):
+        return True
+    stack = list(getattr(e, 'args', ()) or ())
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (bytes, bytearray)):
+            if b'!empty' in item:
+                return True
+        elif isinstance(item, str):
+            if '!empty' in item:
+                return True
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+    return False
+
+
+def _err_message(e) -> str:
+    # Never store raw str(e) (may embed secrets); keep only the no-such-item marker callers need.
+    return 'no such item' if 'no such item' in str(e).lower() else type(e).__name__
+
+
+def _router_call(path, command, arguments=None, queries=None):
+    if POOL is None:
+        raise RouterError('other', 'offline')
+    try:
+        return POOL.get_api().get_resource(path).call(command, arguments, queries=queries)
+    except RouterError:
+        raise
+    except RouterOsApiParsingError as e:
+        if command == 'print' and _is_empty_parsing(e):
+            return []
+        raise RouterError('other', _err_message(e)) from None
+    except RouterOsApiCommunicationError as e:
+        raise RouterError('trap', _err_message(e)) from None
+    except _TRANSPORT_ERRORS as e:
+        raise RouterError('transport', _err_message(e)) from None
+    except Exception as e:
+        raise RouterError('other', _err_message(e)) from None
+
+
+def _fresh(key, fetch):
+    rows = fetch() or []
+    wall_ts = _now_wall()
+    if key is not None:
+        _cache[key] = (_now_mono(), wall_ts, rows)
+    return rows, wall_ts
+
+
+def _cached(key, ttl, fetch):
+    entry = _cache.get(key)
+    if entry is not None and _now_mono() - entry[0] < ttl:
+        return entry[2], entry[1]
+    return _fresh(key, fetch)
+
+
+def hs_users_fresh():
+    return _fresh('users', lambda: _router_call('/ip/hotspot/user', 'print', {'.proplist': 'name,disabled'}))
+
+
+def hs_users_cached():
+    return _cached('users', 30, lambda: _router_call('/ip/hotspot/user', 'print', {'.proplist': 'name,disabled'}))
+
+
+def hs_active_fresh():
+    return _fresh(None, lambda: _router_call('/ip/hotspot/active', 'print'))
+
+
+def hs_user_fresh(code):
+    return _fresh(None, lambda: _router_call('/ip/hotspot/user', 'print', None, queries={'name': code}))
+
+
+def load_ctx(screen, parsed, refresh=False):
+    parsed = parsed or {}
+    ctx = {'users': None, 'active': None, 'rows': None, 'users_ts': None, 'active_ts': None, 'now_ts': _now_wall()}
+    if screen == 'online':
+        ctx['active'], ctx['active_ts'] = hs_active_fresh()
+    elif screen in ('users', 'usr_pre'):
+        ctx['users'], ctx['users_ts'] = (hs_users_fresh if refresh else hs_users_cached)()
+    elif screen == 'detail':
+        code = parsed.get('code', '')
+        ctx['rows'], _ = hs_user_fresh(code)
+        active_all, ctx['active_ts'] = hs_active_fresh()
+        ctx['active'] = [r for r in active_all if r.get('user') == code]
+    return ctx

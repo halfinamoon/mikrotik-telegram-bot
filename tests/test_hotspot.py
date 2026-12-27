@@ -180,3 +180,81 @@ class TestListScreens(unittest.TestCase):
     def test_finalize_guard(self):
         t, k = hotspot._finalize('x' * 5000, {'inline_keyboard': []})
         self.assertEqual(t, '⚠️ Screen too long — open a smaller list.'); self.assertEqual([b['callback_data'] for b in flat(k)], ['home'])
+
+ROW = {'name': 'ab3k9m', 'password': 'ab3k9m', 'profile': '4000-24Jam', 'comment': 'vc-tg-27.12.26',
+       'disabled': 'false', 'dynamic': 'false', 'id': '*353B', 'uptime': '5h40m03s', 'bytes-in': '629145600', 'bytes-out': '629145600'}
+
+def detail_ctx(row=None, sessions=()):
+    return {'rows': [dict(row or ROW)], 'active': list(sessions)}
+
+def sess(addr, uptime, sid='*A1'):
+    return {'id': sid, 'user': ROW['name'], 'address': addr, 'uptime': uptime}
+
+class TestDetailScreens(unittest.TestCase):
+    def test_detail_online_multi(self):
+        t, k = hotspot.screen_detail(detail_ctx(sessions=[sess('172.20.20.9', '40m', '*A1'), sess('172.20.20.5', '2h15m03s', '*A2')]), 'ab3k9m', 'u:2')
+        lines = t.split('\n')
+        self.assertEqual(lines, ['👤 ab3k9m', '', '🔑 Password: <code>ab3k9m</code>', '📦 Package: 4000-24Jam', '📶 Status: 🟢 Online · 2 sessions',
+                                 '⏱️ Current Uptime: 2h15m', '📈 Total Uptime: 5h40m', '🌐 Sessions:', '   • 172.20.20.5 — 2h15m',
+                                 '   • 172.20.20.9 — 40m', '📊 Used: 1.2 GB', '💬 Comment: vc-tg-27.12.26'])
+        self.assertNotIn('Updated', t)
+        self.assertEqual([b['text'] for b in flat(k)], ['📴 Deactivate', '⛔ Disable', '🗑 Delete', '⬅ Back', '🔄 Refresh', '🏠 Home'])
+        self.assertEqual(k['inline_keyboard'][0][0], {'text': '📴 Deactivate', 'callback_data': 'kick:ab3k9m:u:2'})
+        self.assertEqual([b['callback_data'] for b in k['inline_keyboard'][3]], ['usr:p:2', 'rf:u:ab3k9m:u:2', 'home'])
+
+    def test_detail_single_offline_disabled_notice(self):
+        t, k = hotspot.screen_detail(detail_ctx(sessions=[sess('172.20.20.5', '2h15m')]), 'ab3k9m', 'h')
+        self.assertIn('📶 Status: 🟢 Online\n⏱️ Current Uptime: 2h15m\n📈 Total Uptime: 5h40m\n🌐 IP: 172.20.20.5\n📊 Used: 1.2 GB', t)
+        self.assertNotIn('Sessions:', t)
+        t2, k2 = hotspot.screen_detail(detail_ctx(), 'ab3k9m', 'h', notice='✅ Disabled — 1 session ended')
+        self.assertIn('👤 ab3k9m\n✅ Disabled — 1 session ended\n\n🔑 Password:', t2)
+        self.assertNotIn('Current Uptime', t2); self.assertNotIn('🌐', t2)
+        self.assertEqual(k2['inline_keyboard'][0], [{'text': '📴 Offline', 'disabled': {}}])
+        self.assertEqual(k2['inline_keyboard'][1], [{'text': '⛔ Disable', 'callback_data': 'dis:ab3k9m:h'}])
+        self.assertEqual(k2['inline_keyboard'][2], [{'text': '🗑 Delete', 'callback_data': 'del:ab3k9m:h', 'style': 'danger'}])
+        t3, k3 = hotspot.screen_detail(detail_ctx({**ROW, 'disabled': 'true'}), 'ab3k9m', 'h')
+        self.assertIn('📶 Status: ⛔ Disabled · ⚪ Offline', t3)
+        self.assertEqual(k3['inline_keyboard'][1], [{'text': '✅ Enable', 'callback_data': 'en:ab3k9m:h', 'style': 'success'}])
+        self.assertEqual(k3['inline_keyboard'][3][1], {'text': '🔄 Refresh', 'callback_data': 'rf:u:ab3k9m:h'})
+
+    def test_detail_protected_and_missing_values(self):
+        prot = {'name': 'default-trial', 'password': None, 'profile': None, 'comment': 'counters', 'disabled': 'false', 'dynamic': 'false', 'id': '*1'}
+        t, k = hotspot.screen_detail(detail_ctx(prot), 'default-trial', 'h', notice='ignored')
+        self.assertEqual(t, '👤 default-trial\n🛡️ Built-in router account — read-only')
+        self.assertEqual([b['text'] for b in flat(k)], ['⬅ Back', '🔄 Refresh', '🏠 Home'])
+        t2, k2 = hotspot.screen_detail(detail_ctx({**ROW, 'dynamic': 'true'}), 'ab3k9m', 'h')
+        self.assertEqual(t2, '👤 ab3k9m\n🛡️ Protected account — read-only')
+        self.assertFalse(any(b.get('callback_data', '').split(':')[0] in ('kick', 'dis', 'en', 'del') for b in flat(k2)))
+        t3, _ = hotspot.screen_detail(detail_ctx({**ROW, 'comment': '', 'uptime': '', 'bytes-in': '', 'bytes-out': 'x'}), 'ab3k9m', 'h')
+        self.assertIn('📈 Total Uptime: —', t3); self.assertIn('📊 Used: 0.0 MB', t3); self.assertIn('💬 Comment: —', t3)
+        self.assertEqual(hotspot.screen_detail(detail_ctx({**ROW, 'password': ''}), 'ab3k9m', 'h')[0], '👤 ab3k9m\n🛡️ Protected account — read-only')
+
+    def test_detail_escaping(self):
+        row = {**ROW, 'password': '<b>&p', 'profile': '<i>p', 'comment': '</code><b>&"' + 'x' * 300}
+        t, _ = hotspot.screen_detail(detail_ctx(row, sessions=[sess('<x>', '5m')]), 'ab3k9m', 'h')
+        self.assertIn('🔑 Password: <code>&lt;b&gt;&amp;p</code>', t)
+        self.assertIn('📦 Package: &lt;i&gt;p', t); self.assertIn('🌐 IP: &lt;x&gt;', t)
+        self.assertIn('&lt;/code&gt;&lt;b&gt;&amp;"', t); self.assertNotIn('<b>', t); self.assertNotIn('x' * 121, t)
+
+    def test_confirm(self):
+        t, k = hotspot.screen_confirm(detail_ctx(sessions=[sess('1.1.1.1', '5m')]), 'ab3k9m', 'u:2')
+        self.assertEqual(t, '⚠️ Delete ab3k9m?\nThis cannot be undone.\n\n🔑 Password: ab3k9m\n📦 Package: 4000-24Jam\n📶 Status: 🟢 Online · 1 session')
+        self.assertEqual(flat(k), [{'text': '❌ Cancel', 'callback_data': 'u:ab3k9m:u:2'},
+                                    {'text': '🗑 Yes, delete', 'callback_data': 'delyes:ab3k9m:*353B:u:2', 'style': 'danger'}])
+        long_row = {**ROW, 'name': 'a' * 24, 'id': '*ABCDEF12'}
+        _, k2 = hotspot.screen_confirm(detail_ctx(long_row), 'a' * 24, 's:' + 'p' * 24 + ':12345')
+        self.assertIn('delyes:' + 'a' * 24 + ':*ABCDEF12:h', [b.get('callback_data') for b in flat(k2)])
+        self.assertEqual(k2['inline_keyboard'][0][0]['callback_data'], 'u:' + 'a' * 24 + ':s:' + 'p' * 24 + ':12345')
+        _, k3 = hotspot.screen_confirm(detail_ctx({**long_row, 'id': '*' + 'A' * 34}), 'a' * 24, 'h')
+        self.assertEqual(k3['inline_keyboard'][0][1], {'text': '🗑 Yes, delete', 'disabled': {}})
+
+    def test_edge_screens(self):
+        self.assertEqual(hotspot.screen_deleted('abc'), ('🗑 Deleted abc', hotspot.kb([[{'text': '👥 All users', 'callback_data': 'usr:p:1'}, {'text': '🏠 Home', 'callback_data': 'home'}]])))
+        self.assertEqual(hotspot.screen_notfound('abc')[0], 'User abc not found')
+        self.assertEqual([b['callback_data'] for b in flat(hotspot.screen_notfound('abc')[1])], ['usr:p:1', 'home'])
+        td, kd = hotspot.screen_duplicate('abc', 2)
+        self.assertEqual(td, '⚠️ 2 records share this name — fix in Winbox'); self.assertEqual([b['callback_data'] for b in flat(kd)], ['home'])
+        te, ke = hotspot.screen_error('❌ Router not reachable', retry_data='rf:usr:p:2')
+        self.assertEqual(flat(ke), [{'text': '🔄 Try again', 'callback_data': 'rf:usr:p:2'}, {'text': '🏠 Home', 'callback_data': 'home'}])
+        self.assertEqual(hotspot.screen_error('boom', retry_data='x' * 65, retry_label='🔄 Refresh')[1]['inline_keyboard'][0], [{'text': '🏠 Home', 'callback_data': 'home'}])
+        self.assertEqual(hotspot.screen_error('a<b', retry_data='del:ab3k9m:h')[0], 'a&lt;b')

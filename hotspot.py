@@ -280,6 +280,95 @@ def screen_online(ctx, page):
     return _finalize(header, kb(rows_out))
 
 
+def _status_text(row, sessions, with_count=False):
+    text = ('⛔ Disabled · ' if to_bool(row.get('disabled')) else '') + ('🟢 Online' if sessions else '⚪ Offline')
+    if len(sessions) >= 2:
+        text += f' · {len(sessions)} sessions'
+    elif len(sessions) == 1 and with_count:
+        text += ' · 1 session'
+    return text
+
+
+def _detail_row(ctx, code):
+    rows = ctx.get('rows') or []
+    return next((r for r in rows if r.get('name') == code), rows[0] if rows else {})
+
+
+def screen_detail(ctx, code, origin, notice=None):
+    row = _detail_row(ctx, code)
+    footer = [btn('⬅ Back', origin_to_callback(origin)), btn('🔄 Refresh', f'rf:u:{code}:{origin}'), btn('🏠 Home', 'home')]
+    if is_protected(row):
+        kind = 'Built-in router account' if str(row.get('name') or code) in PROTECTED_NAMES else 'Protected account'
+        return _finalize(f'👤 {esc(code)}\n🛡️ {kind} — read-only', kb([footer]))
+    sessions = sorted(ctx.get('active') or [], key=lambda s: (-_uptime_seconds(s.get('uptime')), str(s.get('address') or '')))
+    def _n(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    pw = row.get('password')
+    lines = [f'👤 {esc(code)}']
+    if notice:
+        lines.append(esc(notice))
+    lines.append('')
+    lines.append(f"🔑 Password: <code>{esc(pw)}</code>" if pw else '🔑 Password: —')
+    lines.append(f"📦 Package: {esc(row.get('profile')) if row.get('profile') else '—'}")
+    lines.append(f'📶 Status: {_status_text(row, sessions)}')
+    if sessions:
+        lines.append(f"⏱️ Current Uptime: {fmt_uptime(sessions[0].get('uptime')) or '—'}")
+    lines.append(f"📈 Total Uptime: {fmt_uptime(row.get('uptime')) or '—'}")
+    if len(sessions) == 1:
+        lines.append(f"🌐 IP: {esc(sessions[0].get('address')) if sessions[0].get('address') else '—'}")
+    elif len(sessions) >= 2:
+        lines.append('🌐 Sessions:')
+        for s in sessions:
+            lines.append(f"   • {esc(s.get('address')) if s.get('address') else '—'} — {fmt_uptime(s.get('uptime')) or '—'}")
+    lines.append(f"📊 Used: {fmt_mb(_n(row.get('bytes-in')) + _n(row.get('bytes-out')))}")
+    comment = str(row.get('comment') or '')[:120]
+    lines.append(f"💬 Comment: {esc(comment) if comment else '—'}")
+    rows_out = [
+        [btn('📴 Deactivate', f'kick:{code}:{origin}')] if sessions else [btn('📴 Offline', disabled=True)],
+        [btn('✅ Enable', f'en:{code}:{origin}', style='success')] if to_bool(row.get('disabled')) else [btn('⛔ Disable', f'dis:{code}:{origin}')],
+        [btn('🗑 Delete', f'del:{code}:{origin}', style='danger')],
+        footer,
+    ]
+    return _finalize('\n'.join(lines), kb(rows_out))
+
+
+def screen_confirm(ctx, code, origin):
+    row = _detail_row(ctx, code)
+    sessions = ctx.get('active') or []
+    text = (f'⚠️ Delete {esc(code)}?\nThis cannot be undone.\n\n'
+            f"🔑 Password: {esc(row.get('password')) if row.get('password') else '—'}\n"
+            f"📦 Package: {esc(row.get('profile')) if row.get('profile') else '—'}\n"
+            f'📶 Status: {_status_text(row, sessions, with_count=True)}')
+    rid = str(row.get('id') or '')
+    payload = f'delyes:{code}:{rid}:{origin}'
+    if len(payload.encode('utf-8')) > 64:
+        payload = f'delyes:{code}:{rid}:h'
+    yes = btn('🗑 Yes, delete', disabled=True) if not ID_RE.fullmatch(rid) or len(payload.encode('utf-8')) > 64 else btn('🗑 Yes, delete', payload, style='danger')
+    return _finalize(text, kb([[btn('❌ Cancel', f'u:{code}:{origin}'), yes]]))
+
+
+def screen_deleted(code):
+    return _finalize(f'🗑 Deleted {esc(code)}', kb([[btn('👥 All users', 'usr:p:1'), btn('🏠 Home', 'home')]]))
+
+
+def screen_notfound(code):
+    return _finalize(f'User {esc(code)} not found', kb([[btn('👥 All users', 'usr:p:1'), btn('🏠 Home', 'home')]]))
+
+
+def screen_duplicate(code, n):
+    return _finalize(f'⚠️ {n} records share this name — fix in Winbox', kb([[btn('🏠 Home', 'home')]]))
+
+
+def screen_error(msg, retry_data=None, retry_label='🔄 Try again'):
+    row = [btn('🏠 Home', 'home')]
+    if isinstance(retry_data, str) and retry_data and retry_data.isascii() and len(retry_data.encode('utf-8')) <= 64:
+        row = [btn(retry_label, retry_data), btn('🏠 Home', 'home')]
+    return _finalize(esc(msg), kb([row]))
+
+
 POOL = None
 BOT_TOKEN = ''
 ADMIN_IDS = set()

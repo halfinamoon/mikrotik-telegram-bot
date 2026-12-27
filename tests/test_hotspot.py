@@ -466,6 +466,23 @@ class TestActions(unittest.TestCase):
             self.assertEqual(flat(ke), [{'text': '🔄 Refresh', 'callback_data': 'rf:u:ab3k9m:s:ab:2'}, {'text': '🏠 Home', 'callback_data': 'home'}])
             self.assertIn('outcome=error', cm2.output[-1])
 
+    def test_run_action_del_open_paths_audit_refusals_and_error(self):
+        with self.assertLogs(hotspot.logger, level='WARNING') as cm:
+            t, _ = hotspot.run_action(self.cq, hotspot.parse_callback('del:nope:h'))
+            self.assertEqual(t, 'User nope not found')
+            self.assertIn('action=delete target=no…e outcome=refused', cm.output[-1])
+            self.api.users.append({**ROW, 'id': '*353C'})
+            t, _ = hotspot.run_action(self.cq, hotspot.parse_callback('del:ab3k9m:h'))
+            self.assertIn('2 records share this name', t)
+            self.assertIn('action=delete target=ab…m outcome=refused', cm.output[-1])
+            self.api.users.pop()
+            self.api.fail = lambda *a: (_ for _ in ()).throw(RouterOsApiConnectionError('x'))
+            t, k = hotspot.run_action(self.cq, hotspot.parse_callback('del:ab3k9m:h'))
+            self.assertEqual(t, '❌ Router not reachable')
+            self.assertEqual(flat(k), [{'text': '🔄 Try again', 'callback_data': 'del:ab3k9m:h'}, {'text': '🏠 Home', 'callback_data': 'home'}])
+            self.assertIn('action=delete target=ab…m outcome=error', cm.output[-1])
+        self.assertEqual([c for c in self.api.calls if c[1] in ('set', 'remove')], [])
+
 class TestTransport(unittest.TestCase):
     def test_tg_error_paths_and_no_raise(self):
         import requests

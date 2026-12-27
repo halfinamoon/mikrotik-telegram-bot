@@ -640,11 +640,14 @@ def run_action(cq, parsed):
         try:
             ctx = load_ctx('detail', {'code': code})
         except RouterError:
+            logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, 'delete', target, 'error')
             return screen_error('❌ Router not reachable', retry_data=f'del:{code}:{origin}')
         rows = ctx.get('rows') or []
         if not rows:
+            logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, 'delete', target, 'refused')
             return screen_notfound(code)
         if len(rows) > 1:
+            logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, 'delete', target, 'refused')
             return screen_duplicate(code, len(rows))
         if is_protected(rows[0]):
             logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, 'delete', target, 'refused')

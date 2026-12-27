@@ -499,3 +499,192 @@ def load_ctx(screen, parsed, refresh=False):
         active_all, ctx['active_ts'] = hs_active_fresh()
         ctx['active'] = [r for r in active_all if r.get('user') == code]
     return ctx
+
+
+def _is_no_such_item(e) -> bool:
+    parts = []
+    try:
+        parts.append(str(e))
+    except Exception:
+        pass
+    original = getattr(e, 'original_message', None)
+    if original is not None:
+        parts.append(original.decode('utf-8', 'ignore') if isinstance(original, (bytes, bytearray)) else str(original))
+    stack = list(getattr(e, 'args', ()) or ())
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (bytes, bytearray)):
+            parts.append(item.decode('utf-8', 'ignore'))
+        elif isinstance(item, str):
+            parts.append(item)
+        elif isinstance(item, (list, tuple, set)):
+            stack.extend(item)
+        elif item is not None:
+            parts.append(str(item))
+    return any('no such item' in p.lower() for p in parts)
+
+
+def _kick_sessions(sessions):
+    # -> (kicked, failed); a vanished session ('no such item' trap) counts as kicked.
+    kicked = 0
+    for session in sessions or []:
+        try:
+            POOL.get_api().get_resource('/ip/hotspot/active').call('remove', {'.id': session.get('id')})
+            kicked += 1
+        except RouterOsApiCommunicationError as e:
+            if _is_no_such_item(e):
+                kicked += 1
+                continue
+            return kicked, True
+        except Exception:
+            return kicked, True
+    return kicked, False
+
+
+def _reread_user_active(code):
+    try:
+        rows, _ = hs_user_fresh(code)
+        rows = list(rows or [])
+    except Exception:
+        rows = []
+    try:
+        active_rows, _ = hs_active_fresh()
+        active = [a for a in (active_rows or []) if a.get('user') == code]
+    except Exception:
+        active = []
+    return rows, active
+
+
+def _ended(n):
+    return f"{n} session ended" if n == 1 else f"{n} sessions ended"
+
+
+def hs_apply_action(code, action, expect_id=None):
+    try:
+        try:
+            rows, _ = hs_user_fresh(code)
+            active_rows, _ = hs_active_fresh()
+        except Exception:
+            return 'error', None, [], []
+        rows = list(rows or [])
+        sessions = [a for a in (active_rows or []) if a.get('user') == code]
+        if not rows:
+            return 'not_found', None, [], sessions
+        if len(rows) > 1:
+            return 'duplicate', None, rows, sessions
+        row = rows[0]
+        if is_protected(row):
+            return 'protected', None, rows, sessions
+        if action == 'delete' and row.get('id') != expect_id:
+            return 'changed', None, rows, sessions
+        if action not in ('kick', 'disable', 'enable', 'delete'):
+            return 'error', None, rows, sessions
+
+        def finish(status, banner):
+            fresh_rows, fresh_active = _reread_user_active(code)
+            return status, banner, fresh_rows, fresh_active
+
+        def failed_result(mutations):
+            if mutations:
+                return finish('partial', '⚠️ Partly applied — showing current state')
+            return finish('error', None)
+
+        if action == 'kick':
+            if not sessions:
+                return finish('ok', 'Not online')
+            kicked, failed = _kick_sessions(sessions)
+            if failed:
+                return failed_result(kicked)
+            return finish('ok', f'✅ Disconnected — {_ended(kicked)}')
+
+        if action == 'enable':
+            if not to_bool(row.get('disabled')):
+                return finish('ok', 'Already enabled')
+            try:
+                POOL.get_api().get_resource('/ip/hotspot/user').call('set', {'.id': row['id'], 'disabled': 'no'})
+            except Exception:
+                return finish('error', None)
+            return finish('ok', '✅ Enabled')
+
+        # disable / delete: kick all sessions first.
+        kicked, failed = _kick_sessions(sessions)
+        if failed:
+            return failed_result(kicked)
+        suffix = f' — {_ended(kicked)}' if kicked else ''
+        if action == 'disable':
+            if to_bool(row.get('disabled')):
+                return finish('ok', 'Already disabled' + suffix)
+            try:
+                POOL.get_api().get_resource('/ip/hotspot/user').call('set', {'.id': row['id'], 'disabled': 'yes'})
+            except Exception:
+                return failed_result(kicked)
+            return finish('ok', '✅ Disabled' + suffix)
+        # delete
+        try:
+            POOL.get_api().get_resource('/ip/hotspot/user').call('remove', {'.id': row['id']})
+        except Exception:
+            return failed_result(kicked)
+        return finish('ok', None)
+    finally:
+        invalidate_caches()
+
+
+def run_action(cq, parsed):
+    parsed = parsed or {}
+    cmd = parsed.get('cmd')
+    code = parsed.get('code') or ''
+    origin = parsed.get('origin') or 'h'
+    admin_id = (cq.get('from') or {}).get('id') if isinstance(cq, dict) else None
+    target = code[:2] + '…' + code[-1:] if code else ''
+    if cmd == 'del':
+        try:
+            ctx = load_ctx('detail', {'code': code})
+        except RouterError:
+            return screen_error('❌ Router not reachable', retry_data=f'del:{code}:{origin}')
+        rows = ctx.get('rows') or []
+        if not rows:
+            return screen_notfound(code)
+        if len(rows) > 1:
+            return screen_duplicate(code, len(rows))
+        if is_protected(rows[0]):
+            logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, 'delete', target, 'refused')
+            return screen_detail(ctx, code, origin, notice=None)
+        return screen_confirm(ctx, code, origin)
+    action = {'kick': 'kick', 'dis': 'disable', 'en': 'enable', 'delyes': 'delete'}.get(cmd)
+    if action is None:
+        return screen_error('❌ Router not reachable')
+    expect_id = parsed.get('id') if cmd == 'delyes' else None
+    status, banner, rows, active = hs_apply_action(code, action, expect_id=expect_id)
+    ctx = {'rows': rows, 'active': active, 'now_ts': _now_wall()}
+    if status == 'partial':
+        outcome = 'partial'
+    elif status == 'error':
+        outcome = 'error'
+    elif status in ('not_found', 'duplicate', 'protected', 'changed'):
+        outcome = 'refused'
+    elif banner in ('Already enabled', 'Already disabled', 'Not online'):
+        outcome = 'refused'
+    else:
+        outcome = 'ok'
+    logger.warning("hs admin=%s action=%s target=%s outcome=%s", admin_id, action, target, outcome)
+    if status == 'ok' and action == 'delete':
+        return screen_deleted(code)
+    if status == 'ok':
+        return screen_detail(ctx, code, origin, notice=banner)
+    if status == 'partial':
+        if rows:
+            return screen_detail(ctx, code, origin, notice=banner or '⚠️ Partly applied — showing current state')
+        return screen_notfound(code)
+    if status == 'error':
+        if rows:
+            return screen_detail(ctx, code, origin, notice='❌ Router error — showing current state')
+        return screen_error('❌ Router not reachable', retry_data=f'rf:u:{code}:{origin}', retry_label='🔄 Refresh')
+    if status == 'changed':
+        return screen_detail(ctx, code, origin, notice='⚠️ Changed since this screen — refreshed')
+    if status == 'protected':
+        return screen_detail(ctx, code, origin, notice=None)
+    if status == 'not_found':
+        return screen_notfound(code)
+    if status == 'duplicate':
+        return screen_duplicate(code, len(rows))
+    return screen_error('❌ Router not reachable', retry_data=f'rf:u:{code}:{origin}', retry_label='🔄 Refresh')

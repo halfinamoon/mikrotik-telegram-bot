@@ -154,5 +154,95 @@ class TestListScreens(unittest.TestCase):
         self.assertIn('usr:pkg:4000-24Jam:p:1', [b.get('callback_data') for b in flat])
 
 
+def detail_ctx(row, sessions=(), profs=None):
+    return {'users': [], 'profiles': profs or [{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}],
+            'active': list(sessions), 'rows': [row], 'now_ts': 0, 'users_ts': 0, 'profiles_ts': 0, 'active_ts': 0}
+
+ROW = {'name': 'ab3k9m', 'password': 'ab3k9m', 'profile': '4000-24Jam', 'comment': 'vc-tg-27.12.26',
+       'disabled': 'false', 'dynamic': 'false', 'id': '*353B', 'uptime': '0s', 'bytes-in': '0', 'bytes-out': '0'}
+
+class TestMoreScreens(unittest.TestCase):
+    def _flat(self, k): return [b for r in k['inline_keyboard'] for b in r]
+
+    def test_make1_only_eligible(self):
+        t, k = hotspot.screen_make1(make_ctx())
+        self.assertIn('Step 1 of 2', t); flat = self._flat(k)
+        self.assertIn('new:pk:4000-24Jam', [b.get('callback_data') for b in flat])
+        self.assertNotIn('default', str(flat))
+
+    def test_make2_counts(self):
+        t, k = hotspot.screen_make2(make_ctx(), '4000-24Jam')
+        datas = [b.get('callback_data') for b in self._flat(k)]
+        for n in hotspot.COUNTS: self.assertIn(f'new:go:4000-24Jam:{n}', datas)
+        self.assertIn('newmenu', datas); self.assertIn('home', datas)
+
+    def test_created_variants(self):
+        ctx = make_ctx()
+        t, k = hotspot.screen_created(ctx, '4000-24Jam', ['aaaaaa', 'bbbbbb'], 0, [])
+        self.assertIn('✅ 2 vouchers created — 4000-24Jam (valid 1 day)', t)
+        self.assertIn('new:go:4000-24Jam:2:m', [b.get('callback_data') for b in self._flat(k)])
+        t2, k2 = hotspot.screen_created(ctx, '4000-24Jam', ['aaaaaa'], 1, ['cccccc'])
+        self.assertIn('Created 1 of 3', t2); self.assertIn('1 failed', t2); self.assertIn('1 unknown', t2)
+        self.assertIn('❓ May exist in Winbox', t2); self.assertIn('cccccc', t2)
+        self.assertIn('new:go:4000-24Jam:1:m', [b.get('callback_data') for b in self._flat(k2)])
+        t3, k3 = hotspot.screen_created(ctx, '4000-24Jam', ['aaaaaa'], 0, ['cccccc'])
+        self.assertNotIn(':m', str(k3)); self.assertIn('cccccc', t3)      # no make button
+        t4, k4 = hotspot.screen_created(ctx, '4000-24Jam', [], 5, [])
+        self.assertIn('None created', t4); self.assertIn('new:go:4000-24Jam:5:m', [b.get('callback_data') for b in self._flat(k4)])
+
+    def test_created_rounds_failed_count(self):
+        t, k = hotspot.screen_created(make_ctx(), '4000-24Jam', ['aaaaaa'], 3, [])
+        flat = self._flat(k)
+        self.assertIn('🔁 Make 5 more', [b['text'] for b in flat])
+        self.assertIn('new:go:4000-24Jam:5:m', [b.get('callback_data') for b in flat])
+
+    def test_detail_states(self):
+        ctx = detail_ctx(ROW, [{'user': 'ab3k9m', 'address': '172.20.20.9', 'uptime': '5m', 'id': '*A1'},
+                               {'user': 'ab3k9m', 'address': '172.20.20.10', 'uptime': '1m', 'id': '*A2'}])
+        t, k = hotspot.screen_detail(ctx, 'ab3k9m', 'u:2')
+        self.assertIn('🟢 online (2 sessions)', t); flat = self._flat(k)
+        self.assertIn('kick:ab3k9m:u:2', [b.get('callback_data') for b in flat])
+        self.assertIn('🦵 Kick both', [b['text'] for b in flat if b.get('callback_data', '').startswith('kick:')])
+        self.assertIn('usr:p:2', [b.get('callback_data') for b in flat])               # Back -> origin list page
+        self.assertIn('rf:u:ab3k9m:u:2', [b.get('callback_data') for b in flat])       # Refresh detail
+        # offline -> disabled Kick
+        t2, k2 = hotspot.screen_detail(detail_ctx({**ROW, 'disabled': 'true'}), 'ab3k9m', 'h', notice='Already disabled')
+        self.assertIn('⚪ offline', t2); self.assertIn('⛔ disabled', t2); self.assertIn('Already disabled', t2)
+        self.assertIn({'text': '🦵 Kick', 'disabled': {}}, self._flat(k2))
+        self.assertIn('✅ Enable', [b['text'] for b in self._flat(k2)])
+        # protected -> read-only, placeholders
+        prot = {'name': 'default-trial', 'password': None, 'profile': None, 'comment': 'counters and limits for trial users', 'disabled': 'false', 'dynamic': 'false', 'id': '*1'}
+        t3, k3 = hotspot.screen_detail(detail_ctx(prot), 'default-trial', 'h')
+        self.assertIn('🛡 protected — read-only', t3); self.assertIn('Password: —', t3); self.assertIn('Package: —', t3)
+        datas3 = [b.get('callback_data') for b in self._flat(k3)]
+        self.assertFalse(any(d and d.split(':')[0] in ('kick', 'dis', 'en', 'del') for d in datas3))
+        # HTML escaping + trim
+        t4, _ = hotspot.screen_detail(detail_ctx({**ROW, 'comment': '<b>&"' + 'x' * 300}), 'ab3k9m', 'h')
+        self.assertIn('&lt;b&gt;&amp;', t4); self.assertNotIn('<b>', t4)
+
+    def test_confirm_and_overflow(self):
+        ctx = detail_ctx(ROW)
+        t, k = hotspot.screen_confirm(ctx, 'ab3k9m', 'u:2')
+        flat = self._flat(k)
+        self.assertIn('delyes:ab3k9m:*353B:u:2', [b.get('callback_data') for b in flat])
+        self.assertIn('u:ab3k9m:u:2', [b.get('callback_data') for b in flat])         # Cancel
+        long_row = {**ROW, 'name': 'a' * 24, 'id': '*ABCDEF12'}
+        t2, k2 = hotspot.screen_confirm(detail_ctx(long_row), 'a' * 24, 'k:' + 'p' * 21 + ':317')
+        self.assertIn('delyes:' + 'a' * 24 + ':*ABCDEF12:h', [b.get('callback_data') for b in self._flat(k2)])
+
+    def test_outcome_screens(self):
+        t, k = hotspot.screen_find_prompt()
+        self.assertEqual(k, {'force_reply': True, 'input_field_placeholder': 'Code starts with…'})
+        self.assertEqual(t, hotspot.FIND_PROMPT)
+        nt, nk = hotspot.screen_notfound('abc')
+        self.assertEqual([b['callback_data'] for r in nk['inline_keyboard'] for b in r], ['usr:p:1', 'home'])
+        self.assertIn('2 records share this name', hotspot.screen_duplicate('abc', 2)[0])
+        self.assertEqual([b['callback_data'] for r in hotspot.screen_duplicate('abc', 2)[1]['inline_keyboard'] for b in r], ['home'])
+        self.assertEqual([b['callback_data'] for r in hotspot.screen_error('x')[1]['inline_keyboard'] for b in r], ['home'])
+        self.assertIn('👥 All users', str(hotspot.screen_empty('pkg', '4000-24Jam')[1]))
+        self.assertNotIn('All users', str(hotspot.screen_empty('act', '')[1]))
+        self.assertEqual(hotspot.screen_deleted('abc')[1]['inline_keyboard'][0][0]['callback_data'], 'usr:p:1')
+
+
 if __name__ == '__main__':
     unittest.main()

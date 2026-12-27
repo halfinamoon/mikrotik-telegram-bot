@@ -400,3 +400,174 @@ def screen_packages(ctx):
     lines.extend(invalid_lines)
     rows.append([btn("🔄 Refresh", "rf:pkg"), btn("🏠 Menu", "home")])
     return _finalize("\n".join(lines), kb(rows))
+
+
+_SHORT_VALIDITY = {"8 hours": "8h", "1 day": "1d", "7 days": "7d", "30 days": "30d", "60 days": "60d", "no expiry": "no expiry"}
+
+
+def _prof_of(ctx, name):
+    return next((p for p in ctx.get("profiles") or [] if str(p.get("name") or "") == name), None)
+
+
+def _shared_users(prof) -> str:
+    try:
+        return str(int((prof or {}).get("shared-users")))
+    except (TypeError, ValueError):
+        return "1"
+
+
+def _round_count(n) -> str:
+    for c in COUNTS:
+        if n <= int(c):
+            return c
+    return COUNTS[-1]
+
+
+def _fresh_ts(ctx):
+    if ctx.get("now_ts") is not None:
+        return ctx.get("now_ts")
+    return _oldest_ts(ctx, "users_ts", "profiles_ts", "active_ts")
+
+
+def screen_make1(ctx):
+    rows = []
+    for prof in ctx.get("profiles") or []:
+        name = str(prof.get("name") or "")
+        if not name.isascii() or not PACKAGE_RE.fullmatch(name):
+            continue
+        validity = profile_validity(prof.get("on-login"))
+        if not eligible(validity):
+            continue
+        rows.append([btn(f"{name} · {_SHORT_VALIDITY.get(validity, validity)}", f"new:pk:{name}")])
+    rows.append([btn("🏠 Menu", "home")])
+    return _finalize("🎟️ Make voucher — Step 1 of 2\nTap a package", kb(rows))
+
+
+def screen_make2(ctx, pkg):
+    prof = _prof_of(ctx, pkg)
+    validity = profile_validity(prof.get("on-login")) if prof else "unknown"
+    count = sum(1 for u in ctx.get("users") or [] if u.get("profile") == pkg)
+    text = f"🎟️ {esc(pkg)} — valid {esc(validity)} · {_shared_users(prof)} device(s)\n{count} users · Step 2 of 2 — how many vouchers?"
+    rows = [[btn(n, f"new:go:{pkg}:{n}") for n in COUNTS[:3]],
+            [btn(n, f"new:go:{pkg}:{n}") for n in COUNTS[3:]],
+            [btn("⬅ Back", "newmenu"), btn("🏠 Menu", "home")]]
+    return _finalize(text, kb(rows))
+
+
+def screen_created(ctx, pkg, codes, failed_n, unknown_codes):
+    codes = list(codes or [])
+    unknown_codes = list(unknown_codes or [])
+    a, f, u = len(codes), int(failed_n or 0), len(unknown_codes)
+    total = a + f + u
+    prof = _prof_of(ctx, pkg)
+    validity = profile_validity(prof.get("on-login")) if prof else "unknown"
+    suffix = (f" · {f} failed" if f > 0 else "") + (f" · {u} unknown" if u > 0 else "")
+    if f == 0 and u == 0:
+        head = f"✅ {total} vouchers created — {esc(pkg)} (valid {esc(validity)})"
+    elif a > 0:
+        head = f"⚠️ Created {a} of {total} — {esc(pkg)}{suffix}"
+    else:
+        head = f"❌ None created — {esc(pkg)}{suffix}"
+    lines = [head, f"Tag: {COMMENT_TAG}{fmt_tag(ctx.get('now_ts', 0))} · login = password · tap a code to copy"]
+    lines.extend(f"<code>{esc(c)}</code>" for c in codes)
+    if u > 0:
+        lines.append("❓ May exist in Winbox: " + " ".join(f"<code>{esc(c)}</code>" for c in unknown_codes))
+    footer = []
+    if f == 0 and u == 0 and total > 0:
+        n = _round_count(total)
+        footer.append(btn(f"🔁 Make {n} more", f"new:go:{pkg}:{n}:m", style="success"))
+    elif f > 0:
+        n = _round_count(f)
+        footer.append(btn(f"🔁 Try {n} again" if a == 0 else f"🔁 Make {n} more", f"new:go:{pkg}:{n}:m", style="success"))
+    footer.append(btn("🏠 Menu", "home"))
+    return _finalize("\n".join(lines), kb([footer]))
+
+
+def screen_detail(ctx, code, origin, notice=None):
+    row = (ctx.get("rows") or [{}])[0]
+    active = list(ctx.get("active") or [])
+    protected = is_protected(row)
+    lines = [f"👤 {esc(code)}"]
+    if protected:
+        lines.append("🛡 protected — read-only")
+    if notice:
+        lines.append(esc(notice))
+    lines.append("Password: —" if protected else f"Password: {esc(code)} (login = password)")
+    if protected:
+        lines.append("Package: —")
+    else:
+        pkg = str(row.get("profile") or "—")
+        prof = _prof_of(ctx, pkg)
+        validity = profile_validity(prof.get("on-login")) if prof else "unknown"
+        lines.append(f"Package: {esc(pkg)} · valid {esc(validity)} · {_shared_users(prof)} device(s)")
+    lines.append(f"Comment: {esc(str(row.get('comment') or '')[:120] or '—')}")
+    try:
+        total_bytes = int(row.get("bytes-in") or 0) + int(row.get("bytes-out") or 0)
+    except (TypeError, ValueError):
+        total_bytes = 0
+    lines.append(f"Used: {esc(fmt_uptime(row.get('uptime')) or '—')} · {fmt_mb(total_bytes) if total_bytes > 0 else '0 MB'}")
+    flags = []
+    if to_bool(row.get("disabled")):
+        flags.append("⛔ disabled")
+    flags.append("⚪ offline" if not active else f"🟢 online ({len(active)} session)" if len(active) == 1 else f"🟢 online ({len(active)} sessions)")
+    lines.append(f"Status: {' · '.join(flags)}")
+    for s in active:
+        lines.append(f"• {esc(s.get('address') or '—')} · {esc(fmt_uptime(s.get('uptime')) or '—')}")
+    lines.append(f"Updated {fmt_wib(_fresh_ts(ctx))} WIB")
+    footer = [btn("⬅ Back", origin_to_callback(origin)), btn("🔄 Refresh", f"rf:u:{code}:{origin}"), btn("🏠 Menu", "home")]
+    if protected:
+        rows = [footer]
+    else:
+        if not active:
+            kick = btn("🦵 Kick", disabled=True)
+        elif len(active) == 1:
+            kick = btn("🦵 Kick", f"kick:{code}:{origin}")
+        elif len(active) == 2:
+            kick = btn("🦵 Kick both", f"kick:{code}:{origin}")
+        else:
+            kick = btn(f"🦵 Kick all ({len(active)})", f"kick:{code}:{origin}")
+        toggle = btn("✅ Enable", f"en:{code}:{origin}", style="success") if to_bool(row.get("disabled")) else btn("⛔ Disable", f"dis:{code}:{origin}")
+        rows = [[kick], [toggle], [btn("🗑 Delete", f"del:{code}:{origin}", style="danger")], footer]
+    return _finalize("\n".join(lines), kb(rows))
+
+
+def screen_confirm(ctx, code, origin):
+    row = (ctx.get("rows") or [{}])[0]
+    pkg = str(row.get("profile") or "—")
+    state = []
+    if to_bool(row.get("disabled")):
+        state.append("⛔ disabled")
+    state.append("🟢 online — session will be kicked" if ctx.get("active") else "⚪ offline")
+    text = "\n".join([
+        f"⚠️ Delete voucher {esc(code)}?",
+        f"Package: {esc(pkg)} · {' · '.join(state)} · Updated {fmt_wib(_fresh_ts(ctx))} WIB",
+        "⚠️ This cannot be undone.",
+    ])
+    rid = str(row.get("id") or "")
+    data = f"delyes:{code}:{rid}:{origin}"
+    if len(data.encode("utf-8")) > 64:
+        data = f"delyes:{code}:{rid}:h"
+    rows = [[btn(f"🗑 Yes, delete {code}", data, style="danger")], [btn("❌ Cancel", f"u:{code}:{origin}")]]
+    return _finalize(text, kb(rows))
+
+
+def screen_deleted(code):
+    rows = [[btn("👥 All users", "usr:p:1"), btn("🏠 Menu", "home")]]
+    return _finalize(f"🗑 Deleted {esc(code)}", kb(rows))
+
+
+def screen_find_prompt():
+    return FIND_PROMPT, {"force_reply": True, "input_field_placeholder": FIND_PLACEHOLDER}
+
+
+def screen_notfound(code):
+    rows = [[btn("👥 All users", "usr:p:1"), btn("🏠 Menu", "home")]]
+    return _finalize(f"User {esc(code)} not found", kb(rows))
+
+
+def screen_duplicate(code, n):
+    return _finalize(f"⚠️ {n} records share this name — fix in Winbox", kb([[btn("🏠 Menu", "home")]]))
+
+
+def screen_error(msg):
+    return _finalize(esc(msg), kb([[btn("🏠 Menu", "home")]]))

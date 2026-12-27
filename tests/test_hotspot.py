@@ -448,5 +448,76 @@ class TestCreate(unittest.TestCase):
         self.assertIn('Package changed or not available', t)
 
 
+class TestActions(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[dict(ROW)], profiles=[{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}],
+                           active=[{'id': '*A1', 'user': 'ab3k9m', 'address': '172.20.20.9', 'uptime': '5m'},
+                                   {'id': '*A2', 'user': 'ab3k9m', 'address': '172.20.20.10', 'uptime': '1m'}])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+
+    def test_kick_all_sessions(self):
+        st, banner, rows, active = hotspot.hs_apply_action('ab3k9m', 'kick')
+        self.assertEqual((st, banner), ('ok', 'Kicked 2 session(s)')); self.assertEqual(active, [])
+        st2, banner2, _, _ = hotspot.hs_apply_action('ab3k9m', 'kick')
+        self.assertEqual(banner2, 'Not online')
+
+    def test_disable_kicks_then_disables_and_enable_skips_kick(self):
+        st, banner, rows, active = hotspot.hs_apply_action('ab3k9m', 'disable')
+        self.assertEqual(st, 'ok'); self.assertEqual(rows[0]['disabled'], 'true'); self.assertEqual(active, [])
+        self.assertIn('Disabled', banner); self.assertIn('kicked 2 session(s)', banner)
+        self.api.active = [{'id': '*A3', 'user': 'ab3k9m', 'address': '1.1.1.1', 'uptime': '1m'}]
+        st2, banner2, rows2, active2 = hotspot.hs_apply_action('ab3k9m', 'enable')
+        self.assertEqual((st2, banner2), ('ok', 'Enabled')); self.assertEqual(rows2[0]['disabled'], 'false')
+        self.assertEqual(len(active2), 1)                           # enable never kicks
+
+    def test_protected_duplicate_changed_refuse_before_kick(self):
+        self.api.users.append({'name': 'admin', 'password': 'x', 'profile': 'default', 'comment': '', 'disabled': 'false', 'dynamic': 'false', 'id': '*9'})
+        self.api.active.append({'id': '*A9', 'user': 'admin', 'address': '2.2.2.2', 'uptime': '1m'})
+        st, _, _, active = hotspot.hs_apply_action('admin', 'kick')
+        self.assertEqual(st, 'protected'); self.assertEqual(len(active), 1)
+        st, _, _, active = hotspot.hs_apply_action('admin', 'delete', expect_id='*9')
+        self.assertEqual(st, 'protected'); self.assertTrue(any(u['name'] == 'admin' for u in self.api.users))
+        self.api.users.append({**ROW, 'id': '*353C'})               # duplicate
+        self.assertEqual(hotspot.hs_apply_action('ab3k9m', 'disable')[0], 'duplicate')
+        self.api.users.pop()
+        st, _, rows, _ = hotspot.hs_apply_action('ab3k9m', 'delete', expect_id='*OLD')
+        self.assertEqual(st, 'changed'); self.assertEqual(len(self.api.users), 2)   # admin + untouched ab3k9m
+        self.assertTrue(any(u['name'] == 'ab3k9m' for u in self.api.users))
+
+    def test_vanish_remove_trap_treated_as_kicked(self):
+        def vanish(n):
+            if n == 1:
+                self.api.active = [a for a in self.api.active if a['id'] != '*A1']
+                raise RouterOsApiCommunicationError('Error "no such item" executing command remove', b'no such item')
+        self.api.remove_hook = vanish
+        st, banner, rows, active = hotspot.hs_apply_action('ab3k9m', 'kick')
+        self.assertEqual((st, banner), ('ok', 'Kicked 2 session(s)'))
+        self.assertEqual(active, [])
+        self.assertTrue(any(u['name'] == 'ab3k9m' for u in self.api.users))
+
+    def test_partial_vs_error_and_delete(self):
+        # disable: kick succeeds (2 sessions removed), then set fails -> partial
+        self.api.set_hook = lambda n: (_ for _ in ()).throw(RouterOsApiCommunicationError('trap', b'failure')) if n == 1 else None
+        st, banner, rows, active = hotspot.hs_apply_action('ab3k9m', 'disable')
+        self.assertEqual(st, 'partial'); self.assertIn('Partly applied', banner)
+        self.assertEqual(rows[0]['disabled'], 'false'); self.assertEqual(active, [])
+        # enable: skips kick; set fails before any mutation -> error, active session untouched
+        self.api.users[0]['disabled'] = 'true'
+        self.api.active = [{'id': '*A5', 'user': 'ab3k9m', 'address': '3.3.3.3', 'uptime': '1m'}]
+        self.api.set_hook = lambda n: (_ for _ in ()).throw(RouterOsApiCommunicationError('trap', b'failure'))
+        st, banner, rows, active = hotspot.hs_apply_action('ab3k9m', 'enable')
+        self.assertEqual(st, 'error'); self.assertEqual(len(active), 1)
+        self.api.set_hook = None; self.api.users[0]['disabled'] = 'false'
+        st, _, rows, _ = hotspot.hs_apply_action('ab3k9m', 'delete', expect_id='*353B')
+        self.assertEqual(st, 'ok'); self.assertEqual(rows, [])
+
+    def test_run_action_screens(self):
+        cq = {'id': 'q', 'from': {'id': 7}, 'message': {'message_id': 1, 'chat': {'id': 7, 'type': 'private'}}}
+        t, k = hotspot.run_action(cq, hotspot.parse_callback('del:ab3k9m:u:2'))
+        self.assertIn('Delete voucher ab3k9m?', t); self.assertIn('delyes:ab3k9m:*353B:u:2', str(k))
+        t2, k2 = hotspot.run_action(cq, hotspot.parse_callback('delyes:ab3k9m:*353B:u:2'))
+        self.assertIn('Deleted ab3k9m', t2); self.assertIn('usr:p:1', str(k2))
+
+
 if __name__ == '__main__':
     unittest.main()

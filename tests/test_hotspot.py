@@ -1,4 +1,4 @@
-import unittest, hotspot
+import unittest, os, hotspot
 from unittest.mock import patch
 from routeros_api.exceptions import RouterOsApiCommunicationError, RouterOsApiConnectionError, RouterOsApiParsingError
 
@@ -569,6 +569,45 @@ class TestCallbackRouter(unittest.TestCase):
         self.assertEqual(self.marks[-1][0], 'send')
         self.marks.clear(); self.cq['data'] = 'find'; hotspot.handle_callback(self.cq)
         self.assertEqual(self.marks[0], ('answer', 'Loading…')); self.assertEqual(self.marks[1], ('send', hotspot.FIND_PROMPT))
+
+
+class TestUpdateAndSecret(unittest.TestCase):
+    def setUp(self):
+        self.api = FakeApi(users=[dict(ROW)], profiles=[{'name': '4000-24Jam', 'on-login': ':put (",remc,3000,1d,4000,,")', 'shared-users': '1'}], active=[])
+        hotspot.configure(FakePool(self.api), '123:TEST', {7})
+        self.sent, self.deleted, self.edited = [], [], []
+        for name, rec in (('answer_callback', lambda *a, **k: {'ok': True}), ('edit_message', lambda *a, **k: {'ok': True})):
+            p = patch.object(hotspot, name, rec); p.start(); self.addCleanup(p.stop)
+        p = patch.object(hotspot, 'send_screen', lambda c, t, rm=None: self.sent.append(t) or {'ok': True}); p.start(); self.addCleanup(p.stop)
+        p = patch.object(hotspot, 'delete_message', lambda c, m: self.deleted.append(m) or {'ok': True}); p.start(); self.addCleanup(p.stop)
+
+    def test_verify_secret(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('TELEGRAM_WEBHOOK_SECRET', None)
+            self.assertFalse(hotspot.verify_secret('x'))
+        with patch.dict(os.environ, {'TELEGRAM_WEBHOOK_SECRET': 's3cr3t'}):
+            self.assertTrue(hotspot.verify_secret('s3cr3t')); self.assertFalse(hotspot.verify_secret('no')); self.assertFalse(hotspot.verify_secret(None))
+
+    def test_entries_and_return_table(self):
+        msg = {'text': ' /hotspot ', 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}}
+        self.assertTrue(hotspot.handle_update({'message': msg})); self.assertIn('👥 Hotspot', self.sent[-1])
+        self.assertTrue(hotspot.handle_update({'message': {**msg, 'from': {'id': 8}}})); self.assertEqual(self.sent[-1], hotspot.TEXT_ADMIN)
+        self.assertTrue(hotspot.handle_update({'message': {**msg, 'chat': {'id': -5, 'type': 'group'}}})); self.assertEqual(self.sent[-1], hotspot.TEXT_PRIVATE)
+        self.assertFalse(hotspot.handle_update({'message': {'text': '/status', 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}}}))
+        self.assertFalse(hotspot.handle_update({'edited_message': {}}))
+
+    def test_find_reply_flow(self):
+        prompt = {'message_id': 44, 'from': {'id': 123, 'is_bot': True}, 'text': hotspot.FIND_PROMPT}
+        ok = {'message_id': 45, 'from': {'id': 7}, 'chat': {'id': 7, 'type': 'private'}, 'text': ' AB ', 'reply_to_message': prompt}
+        self.assertTrue(hotspot.is_find_reply(ok))
+        self.assertTrue(hotspot.handle_update({'message': ok}))
+        self.assertEqual(self.deleted, [44]); self.assertIn('Users starting "ab"', self.sent[-1])
+        bad = {**ok, 'text': 'ab!'}; self.sent.clear(); self.deleted.clear()
+        self.assertTrue(hotspot.handle_update({'message': bad}))
+        self.assertEqual(self.deleted, [44]); self.assertEqual(self.sent[-1], hotspot.FIND_INVALID)
+        self.assertFalse(hotspot.is_find_reply({**ok, 'reply_to_message': {**prompt, 'from': {'id': 999}}}))   # not the bot
+        self.assertFalse(hotspot.is_find_reply({k: v for k, v in ok.items() if k != 'reply_to_message'}))
+        self.assertFalse(hotspot.is_find_reply({**ok, 'reply_to_message': {**prompt, 'text': 'some other bot message'}}))
 
 
 if __name__ == '__main__':

@@ -465,3 +465,39 @@ class TestActions(unittest.TestCase):
             self.assertEqual(te, '❌ Router not reachable')
             self.assertEqual(flat(ke), [{'text': '🔄 Refresh', 'callback_data': 'rf:u:ab3k9m:s:ab:2'}, {'text': '🏠 Home', 'callback_data': 'home'}])
             self.assertIn('outcome=error', cm2.output[-1])
+
+class TestTransport(unittest.TestCase):
+    def test_tg_error_paths_and_no_raise(self):
+        import requests
+        hotspot.configure(None, '123:TEST', {7})
+        with patch('hotspot.requests.post', side_effect=requests.ConnectionError('https://api.telegram.org/bot123:TEST/secret')):
+            self.assertEqual(hotspot.tg('editMessageText', {}, 10), {'ok': False, 'description': 'ConnectionError'})
+        class Resp:
+            status_code = 400
+            def json(self): return {'ok': False, 'description': 'Bad Request: message is not modified'}
+        with patch('hotspot.requests.post', return_value=Resp()):
+            self.assertEqual(hotspot.edit_message(1, 2, 't', None)['description'], 'Bad Request: message is not modified')
+
+    def test_payload_shapes_limits_and_edit_fallback(self):
+        seen = []
+        def fake_post(url, json=None, timeout=None):
+            seen.append((url, json, timeout)); return type('R', (), {'status_code': 200, 'json': lambda s: {'ok': True}})()
+        with patch('hotspot.requests.post', fake_post):
+            hotspot.answer_callback('q1', 'x' * 500)
+            hotspot.edit_message(5, 6, 'hi', {'inline_keyboard': []})
+            hotspot.delete_message(5, 6)
+            hotspot._edit_or_send(5, 6, 'new screen', {'inline_keyboard': []})
+        self.assertTrue(seen[0][0].endswith('/answerCallbackQuery')); self.assertEqual(len(seen[0][1]['text']), 200)
+        self.assertEqual(seen[1][0].split('/')[-1], 'editMessageText'); self.assertEqual(seen[1][1]['parse_mode'], 'HTML'); self.assertEqual(seen[1][2], 10)
+        self.assertEqual(seen[2][0].split('/')[-1], 'deleteMessage'); self.assertEqual(seen[2][2], 5)
+        self.assertEqual(seen[3][0].split('/')[-1], 'editMessageText')
+        sent = []
+        with patch.object(hotspot, 'edit_message', lambda *a, **k: {'ok': False, 'description': 'Bad Request: message to edit not found'}), \
+             patch.object(hotspot, 'send_screen', lambda c, t, rm=None: sent.append(t) or {'ok': True}):
+            hotspot._edit_or_send(5, 6, 'fallback', None)
+        self.assertEqual(sent, ['fallback'])
+        with patch.object(hotspot, 'edit_message', lambda *a, **k: {'ok': False, 'description': 'Bad Request: message is not modified'}), \
+             patch.object(hotspot, 'send_screen', lambda *a, **k: (_ for _ in ()).throw(AssertionError('must not send'))):
+            hotspot._edit_or_send(5, 6, 'same', None)
+        with patch.object(hotspot, 'answer_callback', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('x'))):
+            hotspot._answer_best_effort('q', 't')                                        # never raises
